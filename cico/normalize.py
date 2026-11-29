@@ -44,6 +44,53 @@ def call_args(tokens, open_index):
     raise Unsupported('unbalanced parentheses')
 
 
+# Internal (NeuG) CONTAINS is a regular-expression match: `s CONTAINS p` is
+# evaluated as `s =~ '.*p.*'` (NeuG's string predicates, also how its FILLs
+# are executed; e.g. the TPC-H Q13 index `NOT o.comment CONTAINS 'w1.*w2'`).
+# Kuzu/Neo4j CONTAINS is a substring test and the same for a pattern without
+# regex metacharacters.
+REGEX_META = re.compile(r'[.^$*+?()\[\]{}|\\]')
+
+
+def regex_contains(tokens):
+    """Kuzu/Neo4j -> internal: `x =~ '.*P.*'` becomes `x CONTAINS 'P'`; a
+    regex parameter needs its value (specialization inlines it); any other
+    `=~`, and CONTAINS of a literal with regex metacharacters (a substring
+    test the internal regex CONTAINS does not express), are unsupported."""
+    tokenize, render, _ = _tokens()
+    out = []
+    for i, t in enumerate(tokens):
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if t.kind == 'punct' and t.text == '=~':
+            if nxt is not None and nxt.kind == 'param':
+                raise Unsupported(f'=~ {nxt.text}: the regex needs literal values')
+            m = re.fullmatch(r"(['\"])\.\*(.*)\.\*\1", nxt.text, re.S) if nxt is not None and nxt.kind == 'string' else None
+            if m is None:
+                raise Unsupported('=~ other than a literal \'.*P.*\' (internal CONTAINS)')
+            out.append(type(t)('ident', 'CONTAINS', t.ws))
+            continue
+        if t.kind == 'ident' and t.text.upper() == 'CONTAINS' and nxt is not None and nxt.kind == 'string' \
+                and not (i and tokens[i - 1].kind == 'punct' and tokens[i - 1].text == '=~') \
+                and REGEX_META.search(nxt.text[1:-1]):
+            raise Unsupported('CONTAINS of a literal with regex metacharacters (internal CONTAINS is a regex match)')
+        if i and tokens[i - 1].kind == 'punct' and tokens[i - 1].text == '=~' and t.kind == 'string':
+            m = re.fullmatch(r"(['\"])\.\*(.*)\.\*\1", t.text, re.S)
+            out.append(type(t)('string', m[1] + m[2] + m[1], t.ws))
+            continue
+        out.append(t)
+    return out
+
+
+def regex_contains_text(dialect, args, e):
+    """Internal CONTAINS of a pattern with regex metacharacters, printed for
+    Kuzu/Neo4j as the regex match it is; None otherwise."""
+    child = ((e or {}).get('children') or [None, None])[1] or {}
+    text = (child.get('value') or {}).get('text') if child.get('k') == 'LITERAL' else None
+    if not isinstance(text, str) or not REGEX_META.search(text):
+        return None
+    return f"({args[0]} =~ {dialect.string('.*' + text + '.*')})"
+
+
 def rewrite_coalesce(tokens, translate=None):
     """Replace coalesce(...) calls (recursively, args via `translate`)."""
     tokenize, render, _ = _tokens()

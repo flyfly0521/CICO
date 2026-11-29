@@ -97,7 +97,8 @@ std::optional<CanonicalKeyNode> canonicalKeyNode(std::string_view input, size_t 
   }
   if (is(ExpressionType::FUNCTION)) {
     static const std::set<std::string> supported = {
-        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST"};
+        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST",
+        "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
     if (fields.size() < 4 || !supported.contains(fields[2])) return std::nullopt;
     childrenBegin = 4;
   } else if (is(ExpressionType::CASE_ELSE)) {
@@ -228,7 +229,8 @@ std::optional<std::string> structuralKey(
     // their typed arguments/result. The FILL maintenance converter separately
     // verifies that the stored source supports incremental evaluation.
     static const std::set<std::string> supported = {
-        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST"};
+        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST",
+        "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
     if (!supported.contains(function.name)) return std::nullopt;
     appendField(key, function.name);
     appendField(key, function.signatureToString());

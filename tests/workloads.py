@@ -32,12 +32,20 @@ WORKLOADS = {
                  index=['lsqb/*/index.cypher'], mapping='lsqb-neo4j.yaml'),
     'finbench': dict(schema='finbench_sf1', runner='finbench-sf1', manifest='finbench-sf1',
                      index=['finbench/*/index.cypher'], mapping='finbench-neo4j.yaml'),
+    # TPC-H: one graph schema for all three systems (the Kuzu and Neo4j imports
+    # are generated from the NeuG import config); parameters are the shared
+    # manifest's JSON values, no runner conversion.
+    'tpch': dict(schema=None, runner=None, manifest='tpch-sf1',
+                 index=['tpch/*/index.cypher'], mapping='tpch-neo4j.yaml',
+                 graph='NeuG/scripts/import/configs/tpch/graph-tpch.yaml'),
 }
 SYSTEM_DIRS = {'kuzu': 'Kuzu', 'neo4j': 'Neo4j', 'neug': 'NeuG'}
 SKIP = re.compile(r'(setup|create-graph|drop-graph|without-precomputation|README)', re.I)
 
 
 def schema_path(workload):
+    if WORKLOADS[workload].get('graph'):
+        return DOCS / WORKLOADS[workload]['graph']
     target = SCHEMAS / f'{workload}.yaml'
     return target if target.is_file() else NEUG_DBS / WORKLOADS[workload]['schema'] / 'graph.yaml'
 
@@ -149,6 +157,9 @@ def _manifest_key(workload, name):
             return []
         number = 12 if name == 'tcr-13' else int(m[2])
         return [('complex_' if m[1] == 'tcr' else 'simple_') + str(number)]
+    if workload == 'tpch':
+        m = re.fullmatch(r'q(\d+)', name)
+        return [f'tpch-{m[1]}'] if m else []
     return []
 
 
@@ -156,8 +167,10 @@ def parameters(workload, path, text, sample=0):
     """Python values for the parameters referenced by `text` (manifest row
     `sample`); every value of the row (and the runner defaults) when `text` is
     None."""
-    rw = _runner()
     spec = WORKLOADS[workload]
+    if workload == 'tpch':
+        return _tpch_parameters(path, text, sample)
+    rw = _runner()
     values = dict(rw.default_params_for(spec['runner']))
     raw = None
     if spec['manifest']:
@@ -181,6 +194,21 @@ def parameters(workload, path, text, sample=0):
             for spec_key, value in raw.items():
                 key, _, kind = spec_key.partition(':')
                 values[key] = rw.coerce_value(value, kind or None, key)
+    if text is None:
+        return values
+    used = set(re.findall(r'\$([A-Za-z_][A-Za-z0-9_]*)', text))
+    return {k: v for k, v in values.items() if k in used}
+
+
+def _tpch_parameters(path, text, sample=0):
+    """TPC-H manifest row `sample` of the query (JSON values as given: dates
+    stay strings, the queries cast them), with the runner's derived
+    commentCore ('word1.*word2', NeuG/scripts/benchmark/run_tpch.py)."""
+    rows = _manifest_rows(WORKLOADS['tpch']['manifest'])
+    keys = _manifest_key('tpch', query_name(path))
+    values = dict(rows[keys[0]][min(sample, len(rows[keys[0]]) - 1)]) if keys and keys[0] in rows else {}
+    if 'commentCore' not in values and 'word1' in values:
+        values['commentCore'] = f"{values['word1']}.*{values['word2']}"
     if text is None:
         return values
     used = set(re.findall(r'\$([A-Za-z_][A-Za-z0-9_]*)', text))

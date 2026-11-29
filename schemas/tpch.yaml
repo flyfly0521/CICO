@@ -1,0 +1,374 @@
+name: tpch
+store_type: mutable_csr
+schema:
+  vertex_types:
+    - type_id: 0
+      type_name: Region
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: name
+          property_type:
+            string:
+              long_text:
+        - property_id: 2
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+    - type_id: 1
+      type_name: Nation
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: name
+          property_type:
+            string:
+              long_text:
+        - property_id: 2
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+    - type_id: 2
+      type_name: Supplier
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: name
+          property_type:
+            string:
+              long_text:
+        - property_id: 2
+          property_name: address
+          property_type:
+            string:
+              long_text:
+        - property_id: 3
+          property_name: phone
+          property_type:
+            string:
+              long_text:
+        - property_id: 4
+          property_name: acctbal
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 5
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+    - type_id: 3
+      type_name: Customer
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: name
+          property_type:
+            string:
+              long_text:
+        - property_id: 2
+          property_name: address
+          property_type:
+            string:
+              long_text:
+        - property_id: 3
+          property_name: phone
+          property_type:
+            string:
+              long_text:
+        - property_id: 4
+          property_name: acctbal
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 5
+          property_name: mktsegment
+          property_type:
+            string:
+              long_text:
+        - property_id: 6
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+    - type_id: 4
+      type_name: Part
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: name
+          property_type:
+            string:
+              long_text:
+        - property_id: 2
+          property_name: mfgr
+          property_type:
+            string:
+              long_text:
+        - property_id: 3
+          property_name: brand
+          property_type:
+            string:
+              long_text:
+        - property_id: 4
+          property_name: type
+          property_type:
+            string:
+              long_text:
+        - property_id: 5
+          property_name: size
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 6
+          property_name: container
+          property_type:
+            string:
+              long_text:
+        - property_id: 7
+          property_name: retailprice
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 8
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+    - type_id: 5
+      type_name: PartSupp
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: availqty
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 2
+          property_name: supplycost
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 3
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+    - type_id: 6
+      type_name: Orders
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: orderstatus
+          property_type:
+            string:
+              long_text:
+        - property_id: 2
+          property_name: totalprice
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 3
+          property_name: orderdate
+          property_type:
+            temporal:
+              date:
+        - property_id: 4
+          property_name: orderpriority
+          property_type:
+            string:
+              long_text:
+        - property_id: 5
+          property_name: clerk
+          property_type:
+            string:
+              long_text:
+        - property_id: 6
+          property_name: shippriority
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 7
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+    - type_id: 7
+      type_name: Lineitem
+      properties:
+        - property_id: 0
+          property_name: id
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 1
+          property_name: linenumber
+          property_type:
+            primitive_type: DT_SIGNED_INT64
+        - property_id: 2
+          property_name: quantity
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 3
+          property_name: extendedprice
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 4
+          property_name: discount
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 5
+          property_name: tax
+          property_type:
+            primitive_type: DT_DOUBLE
+        - property_id: 6
+          property_name: returnflag
+          property_type:
+            string:
+              long_text:
+        - property_id: 7
+          property_name: linestatus
+          property_type:
+            string:
+              long_text:
+        - property_id: 8
+          property_name: shipdate
+          property_type:
+            temporal:
+              date:
+        - property_id: 9
+          property_name: commitdate
+          property_type:
+            temporal:
+              date:
+        - property_id: 10
+          property_name: receiptdate
+          property_type:
+            temporal:
+              date:
+        - property_id: 11
+          property_name: shipinstruct
+          property_type:
+            string:
+              long_text:
+        - property_id: 12
+          property_name: shipmode
+          property_type:
+            string:
+              long_text:
+        - property_id: 13
+          property_name: comment
+          property_type:
+            string:
+              long_text:
+      primary_keys:
+        - id
+  edge_types:
+    - type_id: 0
+      type_name: N_REGION
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Nation
+          destination_vertex: Region
+          relation: MANY_TO_ONE
+    - type_id: 1
+      type_name: C_NATION
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Customer
+          destination_vertex: Nation
+          relation: MANY_TO_ONE
+    - type_id: 2
+      type_name: S_NATION
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Supplier
+          destination_vertex: Nation
+          relation: MANY_TO_ONE
+    - type_id: 3
+      type_name: PS_PART
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: PartSupp
+          destination_vertex: Part
+          relation: MANY_TO_ONE
+    - type_id: 4
+      type_name: PS_SUPP
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: PartSupp
+          destination_vertex: Supplier
+          relation: MANY_TO_ONE
+    - type_id: 5
+      type_name: O_CUST
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Orders
+          destination_vertex: Customer
+          relation: MANY_TO_ONE
+    - type_id: 6
+      type_name: L_ORDER
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Lineitem
+          destination_vertex: Orders
+          relation: MANY_TO_ONE
+    - type_id: 7
+      type_name: L_PART
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Lineitem
+          destination_vertex: Part
+          relation: MANY_TO_ONE
+    - type_id: 8
+      type_name: L_SUPP
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Lineitem
+          destination_vertex: Supplier
+          relation: MANY_TO_ONE
+    - type_id: 9
+      type_name: L_PS
+      properties:
+        []
+      vertex_type_pair_relations:
+        - source_vertex: Lineitem
+          destination_vertex: PartSupp
+          relation: MANY_TO_ONE

@@ -66,7 +66,7 @@ class KuzuFrontend(IdentityFrontend):
 
     def to_internal(self, cypher):
         from .neo4j import render, tokenize
-        from .normalize import entity_id_comparisons, rewrite_coalesce
+        from .normalize import entity_id_comparisons, regex_contains, rewrite_coalesce
         from .statements import strip_comments
         tokens = self._relaxed(tokenize(strip_comments(cypher).strip().rstrip(';')))
-        return render(entity_id_comparisons(rewrite_coalesce(tokens)))
+        return render(entity_id_comparisons(rewrite_coalesce(regex_contains(tokens))))

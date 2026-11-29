@@ -4384,9 +4384,40 @@ void RewriterV4::nodeIndexRewrite(NormalizedQueryPart& queryPart,
       anchorBoundByEarlierPart &&
       matchClause.getMatchClauseType() == MatchClauseType::MATCH &&
       (matchClause.hasPredicate() || !indexInfo.getPresenceColumns().empty());
+  // A SUM/MIN/MAX read from a node FILL replaces an aggregate over the
+  // anchor's matches; a mandatory MATCH drops anchors without a qualifying
+  // match, while the stored column holds the default for them. The FILL's
+  // row count state (> 0) keeps exactly the anchors that have a group
+  // (TPC-H Q14/Q15/Q20: a part or supplier without a shipment in the window).
+  const bool aggregateNeedsPresence =
+      matchClause.getMatchClauseType() == MatchClauseType::MATCH &&
+      indexInfo.getFillType() == FillEntryType::NODE &&
+      !indexInfo.getRowCountColumn().empty() &&
+      std::any_of(propertyRewriteTargets.begin(), propertyRewriteTargets.end(),
+                  [](const auto& item) {
+                    if (item.first->expressionType != ExpressionType::AGGREGATE_FUNCTION)
+                      return false;
+                    const auto& name = item.first->template constCast<AggregateFunctionExpression>()
+                                           .getFunction().name;
+                    return name == "SUM" || name == "MIN" || name == "MAX";
+                  });
   if (!anchorAlreadyBound || aggregateEndpointPresenceOnlyCandidate ||
-      anchorCarriesBoundFilter) {
+      anchorCarriesBoundFilter || aggregateNeedsPresence) {
     graph.addQueryNode(targetNode);
+    if (aggregateNeedsPresence) {
+      const auto fillTable = getFillTableContext(indexInfo);
+      if (fillTable.has_value() &&
+          fillTable->entry->containsProperty(indexInfo.getRowCountColumn())) {
+        auto present = binder->getExpressionBinder()->bindComparisonExpression(
+            ExpressionType::GREATER_THAN,
+            expression_vector{makeFillPropertyExpression(*fillTable,
+                PropertyRewriteTarget{targetNode->getUniqueName(),
+                    targetNode->getVariableName(), indexInfo.getRowCountColumn()}),
+                binder->getExpressionBinder()->createLiteralExpression(Value(int64_t{0}))});
+        matchClause.setPredicate(binder->getExpressionBinder()->combineBooleanExpressions(
+            ExpressionType::AND, matchClause.getPredicate(), present));
+      }
+    }
     if (matchClause.getMatchClauseType() == MatchClauseType::OPTIONAL_MATCH &&
         !indexInfo.getRowCountColumn().empty()) {
       // A public COUNT(*) column of the FILL holds the same per-group row

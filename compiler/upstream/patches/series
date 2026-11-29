@@ -5,3 +5,4 @@ neug-temporal-predicate-keys.patch
 neug-total-distinct-count.patch
 cico-kuzu-input-rewrites.patch
 cico-neo4j-sum-scalars.patch
+cico-tpch-fill.patch

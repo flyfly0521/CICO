@@ -1881,6 +1881,9 @@ static bool nonNullSourceValue(const binder::Expression& expression,
         expression.constCast<binder::ScalarFunctionExpression>()
             .getFunction()
             .name;
+    if (function.starts_with("CAST") && expression.getNumChildren() >= 1 &&
+        expression.getDataType().getLogicalTypeID() == common::LogicalTypeID::DOUBLE)
+      return nonNullSourceValue(*expression.getChild(0), source);
     if (function != "+" && function != "-" && function != "*")
       return false;
     for (const auto& child : expression.getChildren())

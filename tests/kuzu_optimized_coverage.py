@@ -95,7 +95,11 @@ def index_parameters(workload, key):
     (same derivation as the Kuzu parameter scripts)."""
     name = {'ldbc-bi': lambda k: 'bi-' + k[2:]}.get(workload, lambda k: k)(owner_key(workload, key))
     path = W.DOCS / system_dir() / 'queries/baseline' / workload / f'{name}.cypher'
-    if key == 'bi15w':
+    if workload == 'tpch':
+        # Every value of the sample: the systems' query texts differ (Kuzu Q13
+        # has no commentCore), the index parameter keys are fixed.
+        raw = W.parameters(workload, path, None)
+    elif key == 'bi15w':
         # The shortest-path query reads a precomputed weight, so its text
         # does not mention the dates needed to build the index.
         raw = W.parameters(workload, path, '$startDate $endDate')
@@ -140,23 +144,79 @@ def fill_template(text, key, raw):
             for column in (fwd, post_fwd, rev, post_rev)
         )
         return declarations + rendered
+    if key in TPCH_PARAMETER_KEYS:
+        names = TPCH_PARAMETER_KEYS[key]
+        if text.count('{}') != len(names):
+            raise ValueError(f'tpch {key}/parameter.cypher requires {len(names)} positional placeholders')
+        for name in names:
+            text = text.replace('{}', str(raw[name]), 1)
+        return text
     raise ValueError('positional {} template without a known runner mapping')
 
 
-def register_indexes(mw, workload, keys=None):
+# '{}' placeholders of NeuG/queries/index/tpch/q<N>/parameter.cypher, filled
+# in order (NeuG/scripts/benchmark/run_tpch.py PARAMETER_KEYS).
+TPCH_PARAMETER_KEYS = {
+    'q3': ['date'],
+    'q12': ['shipmode1', 'date', 'dateEnd', 'shipmode2', 'date', 'dateEnd'],
+    'q13': ['commentCore'],
+    'q14': ['date', 'dateEnd'],
+    'q15': ['date', 'dateEnd'],
+    'q19': ['quantity1', 'quantity1', 'quantity2', 'quantity2', 'quantity3', 'quantity3'],
+    'q20': ['date', 'dateEnd'],
+}
+
+MANIFEST_WORKLOADS = {'ldbc-bi': 'bi', 'lsqb': 'lsqb', 'finbench': 'finbench', 'hetionet': 'hetionet'}
+
+
+def manifest_path(entry):
+    """A manifest file reference: a path, or {path, sha256, ...}."""
+    return entry['path'] if isinstance(entry, dict) else entry
+
+
+def catalog_files(workload):
+    """The NeuG index files of the Exp-1 catalog of a workload
+    (experiments/exp-1/manifest.json: setup.neug.<workload> plus every NeuG
+    query's parameter_setup), as paths relative to NeuG/queries/index/<workload>;
+    None when the docs checkout has no such manifest (every file is used)."""
+    path = W.DOCS / 'experiments/exp-1/manifest.json'
+    alias = MANIFEST_WORKLOADS.get(workload)
+    if alias is None or not path.is_file():
+        return None
+    manifest = json.loads(path.read_text())
+    setup = manifest.get('setup', {}).get('neug', {}).get(alias)
+    if setup is None:
+        return None
+    prefix = f'NeuG/queries/index/{workload}/'
+    files = {manifest_path(item) for item in setup}
+    files |= {manifest_path(q['engines']['neug']['parameter_setup']) for q in manifest['queries']
+              if q.get('workload') == alias and q.get('engines', {}).get('neug', {}).get('parameter_setup')}
+    return {f[len(prefix):] for f in files if f.startswith(prefix)}
+
+
+def index_scripts(directory):
+    """Every script of an index directory: index.cypher first, then the other
+    definitions by name, parameter.cypher (per-sample FILLs) last."""
+    order = {'index.cypher': 0, 'parameter.cypher': 2}
+    return sorted(directory.glob('*.cypher'), key=lambda p: (order.get(p.name, 1), p.name))
+
+
+def register_indexes(mw, workload, keys=None, files=None):
     """DDL first, then FILLs; FILLs with more target columns first, so that a
     multi-column definition (e.g. bi15's KNOWS(bi14_case1_fwd, bi15_post_fwd))
     owns its carriers before a single-column definition of the same column
-    (bi14's KNOWS(bi14_case1_fwd)) is offered (stable order otherwise)."""
+    (bi14's KNOWS(bi14_case1_fwd)) is offered (stable order otherwise).
+    `files`: only these scripts (paths relative to the workload's index
+    directory, e.g. 'bi4/forum-country.cypher'), see catalog_files."""
     root = W.DOCS / 'NeuG/queries/index' / workload
     out, ddl, fills = [], [], []
     for directory in sorted(p for p in root.iterdir() if p.is_dir()):
         key = directory.name
         if keys is not None and key not in keys:
             continue
-        for script in ('index.cypher', 'parameter.cypher'):
-            path = directory / script
-            if not path.is_file():
+        for path in index_scripts(directory):
+            script = path.name
+            if files is not None and f'{key}/{script}' not in files:
                 continue
             text = path.read_text()
             params, raw = index_parameters(workload, key) if script == 'parameter.cypher' or '{}' in text else ({}, {})

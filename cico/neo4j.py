@@ -194,7 +194,8 @@ class Neo4jFrontend:
 
     # ----------------------------------------------------------- public API
     def to_internal(self, cypher):
-        tokens = tokenize(strip_comments(cypher).strip().rstrip(';'))
+        from .normalize import regex_contains
+        tokens = regex_contains(tokenize(strip_comments(cypher).strip().rstrip(';')))
         tokens = self._count_relationships(tokens)
         tokens = self._drop_hints(tokens)
         tokens = self._shortest_paths(tokens)
@@ -1567,6 +1568,19 @@ class Neo4jFrontend:
                     out[-len(tokenize(text))].ws = t.ws
                     i = end
                     continue
+                if func == 'date' and not (out and out[-1].text == '.'):
+                    end, inner = self._call_args(tokens, i + 1)
+                    if inner and inner[0].text == '{':
+                        raise Unsupported(f'{t.text}({{...}}) from a map: no internal equivalent')
+                    if inner:
+                        # date(<'YYYY-MM-DD'>) / date(x): the CAST the queries and
+                        # FILLs spell internally; CAST of a string literal folds
+                        # to the DATE literal. date() (today) stays a call.
+                        text = f'CAST({render(self._translate(inner))} AS DATE)'
+                        out.extend(tokenize(text))
+                        out[-len(tokenize(text))].ws = t.ws
+                        i = end
+                        continue
                 if func == 'round':
                     from .normalize import call_args
                     end, args = call_args(tokens, i + 1)
@@ -2344,6 +2358,11 @@ class Neo4jDialect(Dialect):
         return f'{name.lower()}(' + ', '.join(args) + ')'
 
     def function(self, name, args, e=None):
+        if name == 'CONTAINS':
+            from .normalize import regex_contains_text
+            text = regex_contains_text(self, args, e)
+            if text is not None:
+                return text
         if name == 'EQUALS' and e is not None:
             label = self._typed_label(e)
             if label:

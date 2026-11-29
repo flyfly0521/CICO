@@ -21,6 +21,7 @@ class Printed:
     cypher: str
     entity_names: dict = field(default_factory=dict)  # entity uid -> printed variable name
     parts: list = field(default_factory=list)         # QueryPart texts (single query only)
+    restored_names: dict = field(default_factory=dict)  # final RETURN item index -> original column name
 
 
 def is_entity_ref(e):
@@ -102,10 +103,16 @@ class Printer:
         return names
 
     # ---------------------------------------------------------- statement
-    def print(self, statement, final_with=False):
+    def print(self, statement, final_with=False, output_columns=None):
         """final_with: end with `WITH ...` instead of `RETURN ...` so that a
-        caller can append clauses (used to build index materializations)."""
+        caller can append clauses (used to build index materializations).
+        output_columns: the original statement's output columns ([name, type]);
+        an un-aliased RETURN item whose expression the rewrite replaced (e.g.
+        `person.id` read as `post.creatorId`) is aliased to the original
+        column name, which the binder derived from the original expression."""
         self.final_with = final_with
+        self.output_names = [re.sub(r'^_\d+_', '', name) for name, _ in output_columns or []]
+        self.restored_names = {}
         if not statement or statement.get('unsupported') or statement.get('statement_type') != 0:
             raise Unsupported('non-query statement')
         if statement.get('pre_parts') or statement.get('pre_expressions') or statement.get('post_query'):
@@ -141,7 +148,7 @@ class Printer:
         for flag, text in zip(flags, texts[1:]):
             out += (' UNION ALL ' if flag else ' UNION ') + text
         parts = self.part_texts if len(texts) == 1 else []
-        return Printed(self.dialect.finish(out), dict(self.names), parts)
+        return Printed(self.dialect.finish(out), dict(self.names), parts, dict(self.restored_names))
 
     def _single(self, single):
         parts = single.get('parts') or []
@@ -319,7 +326,11 @@ class Printer:
             raise Unsupported('projection names')
         self._check_grouping(projection)
         items, new_alias = [], {}
-        for e, name in zip(expressions, names):
+        originals = getattr(self, 'output_names', None) or []
+        single = len((getattr(self, 'statement', None) or {}).get('single_queries') or []) == 1
+        if not (last and single and len(originals) == len(expressions)):
+            originals = [None] * len(expressions)
+        for position, (e, name, original) in enumerate(zip(expressions, names, originals)):
             if is_entity_ref(e):
                 if self.names.get(e['entity']) != name:
                     raise Unsupported('graph entity projected under a different name')
@@ -329,6 +340,15 @@ class Printer:
             if not name:
                 # Un-aliased item: the binder derives the column name itself
                 # (verified through the output column contract).
+                if original and e.get('k') == 'PROPERTY' and re.fullmatch(r'\w+\.\w+', original) \
+                        and text.replace('`', '') != original:
+                    # The rewritten item may keep the original unique name
+                    # while its text changed; the binder names a column
+                    # after the text, so the original name is restored.
+                    items.append(f'{text} AS {self.dialect.ident(original)}')
+                    new_alias[e['uid']] = original
+                    self.restored_names[position] = original
+                    continue
                 items.append(text)
                 continue
             items.append(text if text == self.dialect.ident(name) else f'{text} AS {self.dialect.ident(name)}')

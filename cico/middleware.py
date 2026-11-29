@@ -813,8 +813,12 @@ class IndexMiddleware:
         parameter_types = self.frontend.parameter_types(parameter_types)
         key = (cypher, json.dumps(parameter_types, sort_keys=True), bool(getattr(self.frontend, 'relax', False)))
         result = self._cached(key, lambda: self._rewrite_query(cypher, parameter_types))
+        # The overall reason ranks the parts (an unsplittable part's
+        # 'unsupported' outranks another part's 'no_index_selected'), so a
+        # part without an index selected is looked for in the detail too.
         retry = result.reason == 'no_index_selected' or result.reason.startswith('engine_error') \
-            or 'needs literal' in (result.detail or '')
+            or 'needs literal' in (result.detail or '') \
+            or bool(re.search(r'part \d+: no_index_selected', result.detail or ''))
         # Some QueryParts rewritten, others not: a FILL built for fixed values
         # may still apply to the remaining parts once the values are inlined.
         partial = result.rewritten and bool(
@@ -1110,7 +1114,14 @@ class IndexMiddleware:
         so e.g. duration({hours: $delta}) converts once $delta is a literal."""
         from .normalize import fold_constants, normalize_temporal_comparisons
         from .surface import check
-        internal = self.frontend.to_internal(cypher)
+        try:
+            internal = self.frontend.to_internal(cypher)
+        except Unsupported as error:
+            # A parameter the frontend can only translate as a value (a regex
+            # of =~): inline the values being specialized in the source text.
+            if not inline or 'needs literal' not in str(error):
+                raise
+            internal = self.frontend.to_internal(inline_parameters(cypher, inline))
         if inline:
             internal = inline_parameters(internal, inline)
         internal = normalize_temporal_comparisons(fold_constants(internal))
@@ -1177,7 +1188,7 @@ class IndexMiddleware:
             return self._fallback(cypher, 'no_index_selected', 'statement changed without reading an index',
                                   **common)
         try:
-            printed = self.printer.print(selected)
+            printed = self.printer.print(selected, output_columns=response.get('columns'))
         except Unsupported as error:
             return self._fallback(cypher, 'unsupported', str(error), **common)
         except (KeyError, TypeError, IndexError) as error:
@@ -1240,6 +1251,15 @@ class IndexMiddleware:
         except EngineError as error:
             return 'verification_bind_failed', error.response.get('error', '')
         pairs = rel_pairs_of(self.schema)
+        if printed.restored_names:
+            # The printer aliased un-aliased final items to the original
+            # column names (Printer.print output_columns): the same IR with
+            # those names, which the output column check below confirms.
+            import copy
+            selected = copy.deepcopy(selected)
+            names = selected['single_queries'][0]['parts'][-1]['projection']['names']
+            for position, name in printed.restored_names.items():
+                names[position] = name
         expected = canonical(selected, printed.entity_names, pairs)
         actual = canonical(rebound['ir'], raw_names(rebound['ir']), pairs)
         difference = first_difference(expected, actual)

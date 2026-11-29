@@ -11,6 +11,7 @@
 #include "neug/compiler/binder/expression/scalar_function_expression.h"
 #include "neug/compiler/binder/expression/variable_expression.h"
 #include "neug/compiler/common/types/timestamp_t.h"
+#include "neug/compiler/common/types/date_t.h"
 #include "neug/compiler/common/constants.h"
 #include "neug/compiler/common/enums/expression_type.h"
 #include "neug/compiler/common/types/types.h"
@@ -88,6 +89,15 @@ std::unique_ptr<::common::IrDataType> ConvertLogicalType(
         temporalType.release());
     break;
   }
+  case LogicalTypeID::DATE: {
+    auto temporalType = std::make_unique<::common::Temporal>();
+    auto date = std::make_unique<::common::Temporal_Date>();
+    date->set_date_format(
+        ::common::Temporal::DateFormat::Temporal_DateFormat_DF_YYYY_MM_DD);
+    temporalType->set_allocated_date(date.release());
+    result->mutable_data_type()->set_allocated_temporal(temporalType.release());
+    break;
+  }
   case LogicalTypeID::NODE: {
     auto graphType = std::make_unique<::common::GraphDataType>();
     graphType->set_element_opt(::common::GraphDataType::GraphElementOpt::
@@ -140,6 +150,9 @@ std::unique_ptr<::common::Value> ConvertLiteralValue(
   case LogicalTypeID::TIMESTAMP:
     valuePB->set_str(
         common::Timestamp::toString(value.getValue<common::timestamp_t>()));
+    break;
+  case LogicalTypeID::DATE:
+    valuePB->set_str(common::Date::toString(value.getValue<common::date_t>()));
     break;
   default:
     THROW_BINDER_EXCEPTION("Unsupported literal type in FILL expression: " +
@@ -240,6 +253,16 @@ std::unique_ptr<::common::ExprOpr> MakeToDatetimeOp(
   return opr;
 }
 
+std::unique_ptr<::common::ExprOpr> MakeToDateOp(
+    const std::string& date, const LogicalType& dataType) {
+  auto opr = std::make_unique<::common::ExprOpr>();
+  auto toDate = std::make_unique<::common::ToDate>();
+  toDate->set_date_str(date);
+  opr->set_allocated_to_date(toDate.release());
+  opr->set_allocated_node_type(ConvertLogicalType(dataType).release());
+  return opr;
+}
+
 class FillIndexExprConverter {
  public:
   explicit FillIndexExprConverter(
@@ -285,7 +308,14 @@ class FillIndexExprConverter {
     switch (expr.expressionType) {
     case ExpressionType::LITERAL: {
       const auto& lit = expr.constCast<binder::LiteralExpression>();
-      target->add_operators()->CopyFrom(*MakeConstOp(lit.getValue()));
+      if (!lit.getValue().isNull() &&
+          lit.getDataType().getLogicalTypeID() == LogicalTypeID::DATE) {
+        target->add_operators()->CopyFrom(*MakeToDateOp(
+            common::Date::toString(lit.getValue().getValue<common::date_t>()),
+            lit.getDataType()));
+      } else {
+        target->add_operators()->CopyFrom(*MakeConstOp(lit.getValue()));
+      }
       break;
     }
     case ExpressionType::PROPERTY: {
@@ -382,6 +412,26 @@ class FillIndexExprConverter {
       const auto& funcExpr = expr.constCast<binder::ScalarFunctionExpression>();
       const std::string& funcName = funcExpr.getFunction().name;
       const auto& children = funcExpr.getChildren();
+      if (funcName == "CONTAINS" || funcName == "STARTS_WITH" ||
+          funcName == "ENDS_WITH") {
+        if (children.size() != 2 ||
+            children[1]->expressionType != ExpressionType::LITERAL)
+          THROW_BINDER_EXCEPTION("FILL string predicate requires a literal pattern");
+        const auto& literal = children[1]->constCast<binder::LiteralExpression>();
+        std::string pattern = literal.getValue().getValue<std::string>();
+        if (funcName == "CONTAINS") pattern = ".*" + pattern + ".*";
+        else if (funcName == "STARTS_WITH") pattern = "^" + pattern + ".*";
+        else pattern = ".*" + pattern + "$";
+        target->add_operators()->CopyFrom(
+            *MakeBrace(::common::ExprOpr::Brace::ExprOpr_Brace_LEFT_BRACE));
+        EmitInto(*children[0], target);
+        target->add_operators()->CopyFrom(
+            *MakeLogicalOp(::common::Logical::REGEX, expr.getDataType()));
+        target->add_operators()->CopyFrom(*MakeConstOp(common::Value(pattern)));
+        target->add_operators()->CopyFrom(
+            *MakeBrace(::common::ExprOpr::Brace::ExprOpr_Brace_RIGHT_BRACE));
+        break;
+      }
       if (children.size() == 2 &&
           (funcName == "+" || funcName == "-" || funcName == "*" ||
            funcName == "/" || funcName == "%")) {

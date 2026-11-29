@@ -1,6 +1,15 @@
 from .base import Dialect
 
 
+def cast_date_literal(self, type_name, text):
+    """DATE literals as CAST(<string> AS DATE): the binder folds that into the
+    DATE literal itself (how the queries spell dates), while date(<string>)
+    stays a function call and would not reproduce the bound literal."""
+    if type_name == 'DATE':
+        return self.cast(self.string(text), 'DATE')
+    return Dialect.temporal_literal(self, type_name, text)
+
+
 class NeugDialect(Dialect):
     """NeuG Cypher: `(n:A:B)` is a label UNION, as in the binder."""
     name = 'neug'
@@ -8,6 +17,8 @@ class NeugDialect(Dialect):
     def coalesce(self, expression, default):
         # NeuG's function catalog has no COALESCE.
         return f'CASE WHEN {expression} IS NULL THEN {default} ELSE {expression} END'
+
+    temporal_literal = cast_date_literal
 
 
 class KuzuDialect(Dialect):
@@ -17,6 +28,16 @@ class KuzuDialect(Dialect):
     name = 'kuzu'
 
     UNBOUNDED = 4294967295
+
+    temporal_literal = cast_date_literal
+
+    def function(self, name, args, e=None):
+        if name == 'CONTAINS':
+            from ..normalize import regex_contains_text
+            text = regex_contains_text(self, args, e)
+            if text is not None:
+                return text
+        return super().function(name, args, e)
 
     def special_expression(self, e, printer):
         # RewriterV4 replaces COUNT by SUM over stored counts and keeps the
