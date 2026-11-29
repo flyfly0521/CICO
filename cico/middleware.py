@@ -545,11 +545,13 @@ class IndexMiddleware:
         return out
 
     # ------------------------------------------------------------ rewrite
-    def rewrite(self, cypher, parameters=None, parameter_types=None):
+    def rewrite(self, cypher, parameters=None, parameter_types=None, embedded_queries=True):
         """Ordinary pipeline; then, only if it leaves the statement unchanged,
         constraint-backed fallbacks.  Declared constraints a rewrite relied on
-        are listed in Result.premises (a superset: probes count as well)."""
-        embedded = getattr(self.frontend, 'embedded_queries', None)
+        are listed in Result.premises (a superset: probes count as well).
+        embedded_queries=False: string-literal queries of a procedure call are
+        not looked for (the statement around them, see _rewrite_embedded)."""
+        embedded = getattr(self.frontend, 'embedded_queries', None) if embedded_queries else None
         found = embedded(cypher) if embedded is not None else None
         if found is not None:
             return self._rewrite_embedded(cypher, *found, parameters, parameter_types)
@@ -615,7 +617,11 @@ class IndexMiddleware:
         embedded_queries, e.g. a GDS Cypher projection): rewrite each as a
         statement of its own, with its own verification guard, under the
         parameters the procedure passes it, and put the rewritten text back
-        into its string literal.  The rest of the statement is unchanged."""
+        into its string literal.  Then the statement around them goes through
+        the ordinary QueryPart pipeline: the procedure's part has no internal
+        equivalent and stays as written (string arguments included), the
+        other parts (e.g. a MATCH ... WITH before the CALL) are rewritten as
+        in any statement."""
         results, replacements = [], {}
         for position, text, mapping in queries:
             used = {inner: parameters[outer] for inner, outer in mapping.items()
@@ -626,16 +632,24 @@ class IndexMiddleware:
             results.append(r)
             if r.rewritten:
                 replacements[position] = r.cypher
-        if not replacements:
+        spliced = self.frontend.splice(tokens, replacements) if replacements else cypher
+        outer = self.rewrite(spliced, parameters, parameter_types, embedded_queries=False)
+        if not replacements and not outer.rewritten:
             best = min(results, key=self._rank)
             notes = ' | '.join(f'query {n}: {r.reason} {r.detail}'.strip() for n, r in enumerate(results, 1))
+            notes += f' | statement: {outer.reason} {outer.detail}'.rstrip()
             return self._fallback(cypher, best.reason, notes)
         done = [n for n, r in enumerate(results, 1) if r.rewritten]
-        merged = Result('query', cypher=self.frontend.splice(tokens, replacements), original=cypher,
-                        rewritten=True, reason='rewritten',
-                        route=':'.join(['embedded'] + [f'query{n}:{results[n - 1].route}' for n in done]),
-                        detail=' | '.join(f'query {n}: {r.reason} {r.detail}'.strip()
-                                          for n, r in enumerate(results, 1) if not r.rewritten or r.detail))
+        route = ['embedded'] + [f'query{n}:{results[n - 1].route}' for n in done] + \
+            ([f'statement:{outer.route}'] if outer.rewritten else [])
+        details = [f'query {n}: {r.reason} {r.detail}'.strip()
+                   for n, r in enumerate(results, 1) if not r.rewritten or r.detail]
+        if outer.detail:
+            details.append(f'statement: {outer.detail}')
+        merged = Result('query', cypher=outer.cypher if outer.rewritten else spliced, original=cypher,
+                        rewritten=True, reason='rewritten', route=':'.join(route), detail=' | '.join(details))
+        if outer.rewritten:
+            results = results + [outer]
         for r in results:
             if r.rewritten:
                 merged.indexes = sorted(set(merged.indexes) | set(r.indexes))

@@ -31,3 +31,10 @@ Neo4j bi-15（windowInteractionSum）；bi-14 的 case2/4 与 case1/3 反向列�
 - 新增 `schemas/tpch.yaml`、`profiles/tpch-neo4j.yaml`、`tests/workloads.py` 的 tpch、`tests/test_tpch_rewrites.py`。
 
 回归：旧的 jcloud-exp rewrite 集结果不变（NeuG 60/60、Kuzu 63/63、Neo4j 63/63）；单测 199/199（5 跳过）。
+
+## GDS 投影前后的 QueryPart（f5bbb32 之后）
+
+带内嵌查询的过程调用（`gds.graph.project.cypher`）原来只改写字符串里的查询，调用前能转换的 QueryPart 不改写。
+现在内嵌查询改写并拼回后，整条语句再走普通的 QueryPart 流程：过程调用所在的 part 原样保留，之前的 part 照常改写、校验。
+调用之后的 part 仍然无法改写（YIELD 的列没有 stub）。final-test 的 Neo4j bi-15/19/20 调用之后只有端点查找，结果不变；
+旧 jcloud-exp Neo4j rewrite 集 63/63 不变；单测 201/201（5 跳过）。

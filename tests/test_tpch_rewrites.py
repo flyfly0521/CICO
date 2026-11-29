@@ -112,5 +112,29 @@ WITH c, count(o) AS c_count RETURN c_count, count(*) AS custdist"""
             self.assertIn('s.tpchNationR AS `n.name`', r.cypher)
 
 
+@unittest.skipUnless(SCHEMA.is_file(), 'schemas/tpch.yaml')
+class EmbeddedProcedureQueries(unittest.TestCase):
+    PREFIX = 'MATCH (s:Supplier)-[:S_NATION]->(n:Nation) WITH s, n.name AS nation '
+
+    def check(self, call, expect_inner):
+        with session('neo4j') as mw:
+            register(mw, NATION)
+            r = mw.execute(self.PREFIX + call + ' RETURN s.id AS sid, nation, graphName')
+            self.assertTrue(r.rewritten, r.detail)
+            # the QueryPart before the GDS call is rewritten as well
+            self.assertTrue(r.cypher.startswith('MATCH (s:Supplier) WITH s, s.tpchNationR AS nation CALL gds.'), r.cypher)
+            self.assertEqual(r.cypher.count('tpchNationR'), 2 if expect_inner else 1)
+
+    def test_outer_part_rewritten_when_the_projection_is_not(self):
+        self.check("CALL gds.graph.project.cypher('g', 'MATCH (x:Part) RETURN id(x) AS id', "
+                   "'MATCH (x:Part)<-[:PS_PART]-(y:PartSupp) RETURN id(x) AS source, id(y) AS target') "
+                   "YIELD graphName", False)
+
+    def test_outer_part_and_projection_rewritten(self):
+        self.check("CALL gds.graph.project.cypher('g', 'MATCH (x:Supplier) RETURN id(x) AS id', "
+                   "'MATCH (x:Supplier)-[:S_NATION]->(m:Nation) WITH x, m.name AS nm "
+                   "RETURN id(x) AS source, id(x) AS target, size(nm) AS w') YIELD graphName", True)
+
+
 if __name__ == '__main__':
     unittest.main()
