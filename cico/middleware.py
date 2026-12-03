@@ -1164,19 +1164,30 @@ class IndexMiddleware:
         except Unsupported as error:
             return self._fallback(cypher, 'frontend_unsupported', str(error))
         result = self._rewrite_internal(cypher, internal, types, inline)
-        factored = self._factored(internal, types)
-        if factored is None:
-            return result
-        # Aggregates over a product of independent arms (product_factoring.py):
-        # the factored statement aggregates each arm in its own stage, where a
-        # per-anchor index can replace each arm. Keep it when it reads more.
-        alternative = self._rewrite_internal(cypher, factored, types, inline)
-        if alternative.rewritten and (not result.rewritten or set(alternative.indexes) > set(result.indexes)):
-            alternative.route = ':'.join(filter(None, ['product_factoring', alternative.route]))
-            alternative.proofs = list(alternative.proofs or []) + [dict(
-                rule='product_factoring', indexes=alternative.indexes,
-                checks=['independent_arms', 'global_count_sum', 'relationship_inequality_diagonal'])]
-            return alternative
+        # Equivalent statements a rule can rewrite further; each is kept when
+        # it reads more indexes than the best so far.
+        #  - product_factoring.py: aggregates over a product of independent
+        #    arms, one stage per arm, where a per-anchor index replaces it.
+        #  - undirected_split.py: a global count over an undirected
+        #    relationship as its two directed counts, each reading its
+        #    direction's carrier without a run-time stored-direction test.
+        from .undirected_split import split
+        alternatives = [
+            ('product_factoring', lambda: self._factored(internal, types),
+             ['independent_arms', 'global_count_sum', 'relationship_inequality_diagonal']),
+            ('undirected_split', lambda: split(internal),
+             ['global_count', 'orientations_partition_undirected_rows']),
+        ]
+        for rule, make, checks in alternatives:
+            text = make()
+            if text is None:
+                continue
+            alternative = self._rewrite_internal(cypher, text, types, inline)
+            if alternative.rewritten and (not result.rewritten or set(alternative.indexes) > set(result.indexes)):
+                alternative.route = ':'.join(filter(None, [rule, alternative.route]))
+                alternative.proofs = list(alternative.proofs or []) + [dict(
+                    rule=rule, indexes=alternative.indexes, checks=checks)]
+                result = alternative
         return result
 
     def _factored(self, internal, types):

@@ -1551,6 +1551,14 @@ class Neo4jFrontend:
                     continue
             if t.kind == 'ident' and i + 1 < n and tokens[i + 1].text == '(':
                 func = t.text.lower()
+                if func in ('startnode', 'endnode') and not (out and out[-1].text == '.'):
+                    # Neo4j's stored endpoints; NeuG binds start_node(r) /
+                    # end_node(r) to the stored _SRC / _DST.
+                    new = tokenize('start_node' if func == 'startnode' else 'end_node')
+                    new[0].ws = t.ws
+                    out.extend(new)
+                    i += 1
+                    continue
                 if func == 'sum' and not (out and out[-1].text == '.'):
                     # Neo4j's sum() of no (non-null) values is 0, NeuG's NULL.
                     end, inner = self._call_args(tokens, i + 1)
@@ -2388,9 +2396,16 @@ class Neo4jDialect(Dialect):
         if name == 'STRUCT_EXTRACT' and e is not None:
             # `x._ID` of a node/relationship value (e.g. an UNWIND variable
             # over relationships(path)): Neo4j's id(x).
-            child = (e.get('children') or [None, None])[1] or {}
-            if child.get('k') == 'LITERAL' and str((child.get('value') or {}).get('text')).upper() == '_ID':
+            children = e.get('children') or [None, None]
+            child = children[1] or {}
+            field = str((child.get('value') or {}).get('text')).upper() if child.get('k') == 'LITERAL' else None
+            if field == '_ID':
                 return f'id({args[0]})'
+            # The stored endpoints of a relationship (e.g. the direction test
+            # of a direction-aware carrier on an undirected match): Neo4j's
+            # startNode() / endNode() are the stored ones.
+            if field in ('_SRC', '_DST') and str((children[0] or {}).get('type', '')).startswith('REL'):
+                return f'{"startNode" if field == "_SRC" else "endNode"}({args[0]})'
         return super().function(name, args, e)
 
     def _typed_label_of(self, e):
