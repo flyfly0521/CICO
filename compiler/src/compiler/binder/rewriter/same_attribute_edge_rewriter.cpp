@@ -1,3 +1,4 @@
+#include <tuple>
 #include "neug/compiler/binder/rewriter/rewrite_events.h"
 #include "neug/compiler/binder/rewriter/same_attribute_edge_rewriter.h"
 
@@ -352,8 +353,9 @@ std::optional<std::string> valueKey(const Expr& value) {
   return value->getDataType().toString() + ":" + literal.getValue().toString();
 }
 
-// Keys proved for `node` by this mandatory clause through the attribute path.
-std::vector<std::string> provedKeys(const BoundMatchClause& match,
+// Nodes at the end of the attribute path from `node` in this mandatory
+// clause: `node.P` equals their P (the path is functional by the index proof).
+std::vector<std::string> pathEnds(const BoundMatchClause& match,
                                     const std::shared_ptr<NodeExpression>& node,
                                     const SubsetIndex& index,
                                     const std::vector<ChainCarrier>& carriers) {
@@ -394,6 +396,18 @@ std::vector<std::string> provedKeys(const BoundMatchClause& match,
     }
     reached = std::move(next);
   }
+  std::vector<std::string> ends;
+  for (const auto& n : frontier) ends.push_back(n->getUniqueName());
+  return ends;
+}
+
+// CICO: value facts `x.P = <non-NULL literal or parameter>` of a mandatory
+// clause, per node unique name. A node carried through WITH keeps its unique
+// name, so a fact stated once (Kuzu/Neo4j BI11: `(country {name: $country})`
+// in the first part, later parts reaching the same `country`) proves the
+// attribute of every endpoint whose path ends at that node.
+std::vector<std::string> valueFacts(const BoundMatchClause& match, const std::string& node,
+                                    const std::string& attribute) {
   std::vector<std::string> keys;
   for (const auto& predicate : match.getConjunctivePredicates()) {
     if (predicate->expressionType != ExpressionType::EQUALS || predicate->getNumChildren() != 2)
@@ -402,11 +416,7 @@ std::vector<std::string> provedKeys(const BoundMatchClause& match,
       const auto property = predicate->getChild(side);
       if (property->expressionType != ExpressionType::PROPERTY) continue;
       const auto& p = property->constCast<PropertyExpression>();
-      if (p.getPropertyName() != index.attribute) continue;
-      const bool onEnd = std::any_of(frontier.begin(), frontier.end(), [&](const auto& n) {
-        return n->getUniqueName() == p.getVariableName();
-      });
-      if (!onEnd) continue;
+      if (p.getPropertyName() != attribute || p.getVariableName() != node) continue;
       if (auto key = valueKey(predicate->getChild(1 - side))) keys.push_back(*key);
     }
   }
@@ -449,10 +459,11 @@ bool hasDistinctMatchCandidate(const BoundRegularQuery& regular) {
   return false;
 }
 
-// A subset read requires one value proof for each endpoint. The full proof
+// A subset read requires a value proof for each endpoint. The full proof
 // path only derives such values from mandatory MATCH conjuncts of the form
-// property = non-NULL literal/parameter, so fewer than two makes every
-// same-attribute source inapplicable.
+// property = non-NULL literal/parameter (one may serve both endpoints when
+// their paths end at the same node), so without one every same-attribute
+// source is inapplicable.
 bool hasTwoAttributeValueProofs(const BoundRegularQuery& regular) {
   size_t count = 0;
   for (size_t q = 0; q < regular.getNumSingleQueries(); ++q) {
@@ -468,7 +479,7 @@ bool hasTwoAttributeValueProofs(const BoundRegularQuery& regular) {
           for (idx_t side = 0; side < 2; ++side) {
             if (predicate->getChild(side)->expressionType == ExpressionType::PROPERTY &&
                 valueKey(predicate->getChild(1 - side))) {
-              if (++count >= 2) return true;
+              if (++count >= 1) return true;   // both endpoints may reach one fact
             }
           }
         }
@@ -531,7 +542,66 @@ std::unordered_set<std::string> collectDependentVarNamesForSubset(const Expr& ex
 
 bool rewriteQuery(NormalizedSingleQuery& query, const SubsetIndex& index, Binder& binder,
                   const std::vector<ChainCarrier>& carriers) {
-  // key -> parts in which it is proved, per node unique name.
+  // Value facts of the attribute: node unique name -> (part, key).
+  std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> facts;
+  for (size_t p = 0; p < query.getNumQueryParts(); ++p) {
+    const auto* part = query.getQueryPart(p);
+    for (idx_t c = 0; c < part->getNumReadingClause(); ++c) {
+      const auto* clause = part->getReadingClause(c);
+      if (!mandatoryMatch(clause)) continue;
+      const auto& match = clause->constCast<BoundMatchClause>();
+      const auto* graphs = match.getQueryGraphCollection();
+      for (idx_t g = 0; g < graphs->getNumQueryGraphs(); ++g)
+        for (const auto& node : graphs->getQueryGraph(g)->getQueryNodes())
+          for (auto& key : valueFacts(match, node->getUniqueName(), index.attribute))
+            facts[node->getUniqueName()].emplace_back(p, std::move(key));
+    }
+  }
+  // `x.P = y.P` conjuncts of mandatory clauses carry a fact from y to x (the
+  // constraint stage writes a node bound by its key so: cico_key.name =
+  // country.name). Facts are kept per (part, key); propagate to a fixpoint.
+  std::vector<std::tuple<std::string, std::string, size_t>> links;
+  for (size_t p = 0; p < query.getNumQueryParts(); ++p) {
+    const auto* part = query.getQueryPart(p);
+    for (idx_t c = 0; c < part->getNumReadingClause(); ++c) {
+      const auto* clause = part->getReadingClause(c);
+      if (!mandatoryMatch(clause)) continue;
+      for (const auto& predicate :
+           clause->constCast<BoundMatchClause>().getConjunctivePredicates()) {
+        if (predicate->expressionType != ExpressionType::EQUALS ||
+            predicate->getNumChildren() != 2) continue;
+        const auto l = predicate->getChild(0), r = predicate->getChild(1);
+        if (l->expressionType != ExpressionType::PROPERTY ||
+            r->expressionType != ExpressionType::PROPERTY) continue;
+        const auto& lp = l->constCast<PropertyExpression>();
+        const auto& rp = r->constCast<PropertyExpression>();
+        if (lp.getPropertyName() != index.attribute || rp.getPropertyName() != index.attribute)
+          continue;
+        links.emplace_back(lp.getVariableName(), rp.getVariableName(), p);
+      }
+    }
+  }
+  for (bool grown = true; grown;) {
+    grown = false;
+    for (const auto& [x, y, linkPart] : links) {
+      for (const auto& [from, to] : {std::pair{y, x}, std::pair{x, y}}) {
+        const auto found = facts.find(from);
+        if (found == facts.end()) continue;
+        const auto known = found->second;
+        for (const auto& [factPart, key] : known) {
+          const std::pair<size_t, std::string> fact{std::max(factPart, linkPart), key};
+          auto& target = facts[to];
+          if (std::find(target.begin(), target.end(), fact) == target.end()) {
+            target.push_back(fact);
+            grown = true;
+          }
+        }
+      }
+    }
+  }
+  // key -> parts in which it is proved, per node unique name: the path of a
+  // mandatory clause ends at a node with a value fact; the proof holds from
+  // the later of the two parts.
   std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> proofs;
   for (size_t p = 0; p < query.getNumQueryParts(); ++p) {
     const auto* part = query.getQueryPart(p);
@@ -542,8 +612,12 @@ bool rewriteQuery(NormalizedSingleQuery& query, const SubsetIndex& index, Binder
       const auto* graphs = match.getQueryGraphCollection();
       for (idx_t g = 0; g < graphs->getNumQueryGraphs(); ++g)
         for (const auto& node : graphs->getQueryGraph(g)->getQueryNodes())
-          for (auto& key : provedKeys(match, node, index, carriers))
-            proofs[node->getUniqueName()].emplace_back(p, std::move(key));
+          for (const auto& end : pathEnds(match, node, index, carriers)) {
+            const auto found = facts.find(end);
+            if (found == facts.end()) continue;
+            for (const auto& [factPart, key] : found->second)
+              proofs[node->getUniqueName()].emplace_back(std::max(p, factPart), key);
+          }
     }
   }
   const auto provedFor = [&](const std::string& node, size_t part) {

@@ -565,12 +565,16 @@ class IndexMiddleware:
         # may rewrite more of them; it is taken only if it does.
         partial = result.rewritten and bool(
             re.search(r'part \d+: (no_index_selected|engine_error)', result.detail or ''))
-        if (not result.rewritten or partial) and self.profile.enabled('constraint_retry'):
+        # A rewritten statement is retried too: a type conjunct the declared
+        # constraints make redundant may keep one FILL out while another is
+        # read (BI3: PERSON(countryName) behind City/Country type filters).
+        if self.profile.enabled('constraint_retry') and self.constraints is not None                 and self.constraints.items:
             if not self.engine.alive():
                 self._restart_engine()     # the ordinary attempt may have hit the memory cap
             relaxed = self._relaxed(cypher, parameters, parameter_types)
             if relaxed is not None and (not result.rewritten
-                                        or len(relaxed.parts or []) > len(result.parts or [])):
+                                        or len(relaxed.parts or []) > len(result.parts or [])
+                                        or set(relaxed.indexes) > set(result.indexes)):
                 result = relaxed
         if not result.rewritten and self.profile.enabled('path_carriers'):
             if not self.engine.alive():
@@ -1155,6 +1159,31 @@ class IndexMiddleware:
             internal = self._to_internal(cypher, inline)
         except Unsupported as error:
             return self._fallback(cypher, 'frontend_unsupported', str(error))
+        result = self._rewrite_internal(cypher, internal, types, inline)
+        factored = self._factored(internal, types)
+        if factored is None:
+            return result
+        # Aggregates over a product of independent arms (product_factoring.py):
+        # the factored statement aggregates each arm in its own stage, where a
+        # per-anchor index can replace each arm. Keep it when it reads more.
+        alternative = self._rewrite_internal(cypher, factored, types, inline)
+        if alternative.rewritten and (not result.rewritten or set(alternative.indexes) > set(result.indexes)):
+            alternative.route = ':'.join(filter(None, ['product_factoring', alternative.route]))
+            alternative.proofs = list(alternative.proofs or []) + [dict(
+                rule='product_factoring', indexes=alternative.indexes,
+                checks=['independent_arms', 'global_count_sum', 'relationship_inequality_diagonal'])]
+            return alternative
+        return result
+
+    def _factored(self, internal, types):
+        from .product_factoring import factor
+        try:
+            ir = self.engine.bind(internal, _used(types, internal))['ir']
+            return factor(ir)
+        except (Unsupported, EngineError, KeyError, TypeError, IndexError):
+            return None
+
+    def _rewrite_internal(self, cypher, internal, types, inline=None):
         try:
             response = self.engine.rewrite(internal, types)
         except EngineError as error:

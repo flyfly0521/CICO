@@ -250,7 +250,11 @@ class Canonicalizer:
                    expressions=[self.expr(e) for e in expressions],
                    names=names,
                    group_by=_set([self.expr(e) for e in p.get('group_by') or []]),
-                   aggregates=_set([self.expr(e) for e in p.get('aggregates') or []]),
+                   # A reference to a column of an earlier WITH is not an
+                   # aggregate of this projection (a rewrite may leave one in
+                   # the list after replacing that column's aggregate).
+                   aggregates=_set([x for x in (self.expr(e) for e in p.get('aggregates') or [])
+                                    if not (isinstance(x, dict) and 'ref' in x)]),
                    ascending=list(p.get('ascending') or []),
                    skip=self.expr(p.get('skip')), limit=self.expr(p.get('limit')))
         incoming = self.scope

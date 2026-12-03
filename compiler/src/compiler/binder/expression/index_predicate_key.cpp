@@ -1,3 +1,4 @@
+#include <cmath>
 #include "neug/compiler/binder/expression/index_predicate_key.h"
 
 #include <algorithm>
@@ -200,6 +201,17 @@ std::optional<std::string> structuralKey(
       const auto value = literal.getValue().getValue<int64_t>();
       if (value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max())
         return structuralKey(LiteralExpression(Value(static_cast<int32_t>(value)), "integer-cast"), bindings);
+    }
+    // An integer constant compared with a floating-point property is bound as
+    // CAST(<int> AS DOUBLE); a FILL source may state the same value as a
+    // DOUBLE literal (repay.amount <> 0 vs <> 0.0). Key exact conversions as
+    // the DOUBLE literal.
+    if (literal.getDataType().getLogicalTypeID() == LogicalTypeID::INT64 &&
+        target.getLogicalTypeID() == LogicalTypeID::DOUBLE) {
+      const auto value = literal.getValue().getValue<int64_t>();
+      const auto converted = static_cast<double>(value);
+      if (static_cast<int64_t>(converted) == value && std::abs(value) <= (int64_t{1} << 53))
+        return structuralKey(LiteralExpression(Value(converted), "double-cast"), bindings);
     }
   }
   std::string key;

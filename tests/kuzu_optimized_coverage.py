@@ -90,6 +90,9 @@ def query_params(workload, path):
     return W.parameters(workload, str(path), Path(path).read_text()) if Path(path).is_file() else {}
 
 
+PARAMETER = re.compile(r'\$[A-Za-z_]\w*')   # a FILL source stated with query parameters
+
+
 def index_parameters(workload, key):
     """Values for a NeuG parameter.cypher, from sample 0 of the owning query
     (same derivation as the Kuzu parameter scripts)."""
@@ -224,7 +227,9 @@ def register_indexes(mw, workload, keys=None, files=None):
             if files is not None and f'{key}/{script}' not in files:
                 continue
             text = path.read_text()
-            params, raw = index_parameters(workload, key) if script == 'parameter.cypher' or '{}' in text else ({}, {})
+            params, raw = (index_parameters(workload, key)
+                           if script == 'parameter.cypher' or '{}' in text or PARAMETER.search(strip_comments(text))
+                           else ({}, {}))
             template_error = None
             try:
                 text = fill_template(text, key, raw)

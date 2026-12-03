@@ -2283,7 +2283,8 @@ class Neo4jDialect(Dialect):
         `CASE WHEN count(a) = 0 THEN null ELSE sum(a) END`."""
         from .canonical import sum_or_zero
         total = sum_or_zero(e)
-        if total is not None:
+        # a SUM projected by an earlier WITH is a value here, not an aggregate
+        if total is not None and total.get('uid') not in (getattr(printer, 'alias_of', None) or {}):
             return self._sum(total, printer)
         if e.get('k') == 'AGGREGATE_FUNCTION' and e.get('function') == 'SUM':
             text = self._sum(e, printer)
