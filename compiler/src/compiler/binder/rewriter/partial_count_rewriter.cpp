@@ -379,7 +379,10 @@ bool rewriteOne(NormalizedSingleQuery& query, size_t position,
 bool rewriteOptionalCountProduct(NormalizedSingleQuery& query,
     const std::vector<SourceCount>& sources, main::ClientContext& context, Binder& binder,
     std::vector<std::string>& usedIndexes) {
-  if (query.getNumQueryParts() != 1) return false;
+  // CICO: also the first part of a longer query, `... WITH count(*) AS c`
+  // (a leading count stage): its one output row feeds the later parts.
+  if (query.getNumQueryParts() < 1) return false;
+  const bool staged = query.getNumQueryParts() > 1;
   auto* part = query.getQueryPartUnsafe(0);
   if (part->hasUpdatingClause() || !part->hasProjectionBody() || part->hasProjectionBodyPredicate()) return false;
   auto* body = part->getProjectionBodyUnsafe();
@@ -459,9 +462,13 @@ bool rewriteOptionalCountProduct(NormalizedSingleQuery& query,
   // SUM's empty-input contract is engine-specific; COUNT(*) always returns 0.
   // Keep a distinct output identity so alias resolution cannot bypass CASE.
   sum->setAlias("");
+  // A later part reads the count by the original aggregate's unique name:
+  // there the zero-guarded output takes that name, the SUM a fresh one.
+  const auto originalName = sum->getUniqueName();
+  if (staged) sum->setUniqueName("optional_count_sum_" + originalName);
   auto ref = std::make_shared<VariableExpression>(sum->getDataType().copy(), sum->getUniqueName(), sum->getUniqueName());
   auto output = std::make_shared<CaseExpression>(LogicalType::INT64(), ref,
-      "optional_count_zero_" + sum->getUniqueName());
+      staged ? originalName : "optional_count_zero_" + sum->getUniqueName());
   output->addCaseAlternative(eb->bindNullOperatorExpression(ExpressionType::IS_NULL, {ref}),
       eb->createLiteralExpression(Value(int64_t{0})));
   output->setParsedName(projections[0]->getParsedName());
@@ -487,7 +494,7 @@ void rewritePartialCounts(BoundStatement& statement,
       const auto* part = query->getQueryPart(p);
       if (part->hasUpdatingClause() || !part->hasProjectionBody()) continue;
       bool optionalCountProduct = false;
-      if (query->getNumQueryParts() == 1 && !part->hasProjectionBodyPredicate()) {
+      if (p == 0 && !part->hasProjectionBodyPredicate()) {
         const auto* body = part->getProjectionBody();
         const auto& aggregates = body->getAggregateExpressions();
         optionalCountProduct = aggregates.size() == 1 &&

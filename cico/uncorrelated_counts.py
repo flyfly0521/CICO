@@ -54,10 +54,26 @@ def _regions(tokens):
     return out
 
 
-def _split_body(body):
-    """(pattern, predicate) of `[MATCH] pattern [WHERE predicate]`, or None."""
+def _split_body(body, rest_allowed=False):
+    """(pattern, predicate[, rest]) of `[MATCH] pattern [WHERE predicate]
+    [OPTIONAL MATCH ...]*`, or None; `rest` (the OPTIONAL clauses) only when
+    `rest_allowed`, otherwise it must be empty."""
     if body and body[0].upper == 'MATCH':
         body = body[1:]
+    rest, depth = [], 0
+    for k, t in enumerate(body):
+        if t.text in '([{':
+            depth += 1
+        elif t.text in ')]}':
+            depth -= 1
+        elif depth == 0 and t.kind == 'ident' and t.upper == 'OPTIONAL':
+            body, rest = body[:k], body[k:]
+            break
+    if rest and not rest_allowed:
+        return None
+    if any(t.kind == 'ident' and t.upper in REJECT | {'WITH', 'RETURN', 'UNWIND', 'ORDER', 'SKIP', 'LIMIT'}
+           and not _nested(rest, t) for t in rest):
+        return None
     i, pattern, predicate = 0, body, []
     while i < len(body):
         if body[i].text in ('(', '[', '{'):
@@ -83,7 +99,7 @@ def _split_body(body):
     if any(t.kind == 'ident' and t.upper in TOP_CLAUSES - {'WHERE'} | REJECT for t in predicate
            if not _nested(predicate, t)):
         return None
-    return pattern, predicate
+    return (pattern, predicate, rest) if rest_allowed else (pattern, predicate)
 
 
 def _nested(tokens, token):
@@ -206,6 +222,61 @@ def _groups(pattern):
     return out
 
 
+def _predicate_rels(tokens):
+    """Relationship groups `(..)-[:T]-(..)` inside a predicate:
+    [(type token index, left node (start, end), right node (start, end), direction)].
+    Only single-type groups count; others give None."""
+    out = []
+    for j, t in enumerate(tokens):
+        if t.text != '[' or j < 2 or tokens[j - 1].text not in ('-', '<-') or tokens[j - 2].text != ')':
+            continue
+        e = closing(tokens, j)
+        if e + 2 >= len(tokens) or tokens[e + 1].text not in ('-', '->') or tokens[e + 2].text != '(':
+            continue
+        inner = tokens[j + 1:e]
+        types = [j + 1 + k for k, x in enumerate(inner) if x.kind in ('ident', 'quoted') and k and inner[k - 1].text in (':', '|')]
+        if len(types) != 1 or any(x.text in ('*', '{') for x in inner):
+            return None
+        depth, ls = 0, j - 2
+        while ls >= 0:
+            depth += tokens[ls].text == ')'
+            depth -= tokens[ls].text == '('
+            if depth == 0:
+                break
+            ls -= 1
+        direction = '->' if tokens[e + 1].text == '->' else '<-' if tokens[j - 1].text == '<-' else '-'
+        out.append((types[0], (ls, j - 2), (e + 2, closing(tokens, e + 2)), direction))
+    return out
+
+
+def _node_label(tokens, group, label_of):
+    """Label of the node group (start, end): its own single label, or that of
+    its variable in the main pattern."""
+    start, end = group
+    inner = tokens[start + 1:end]
+    labels = [x.text for k, x in enumerate(inner) if x.kind in ('ident', 'quoted') and k and inner[k - 1].text == ':']
+    if len(labels) == 1:
+        return labels[0]
+    if not labels and inner and inner[0].kind == 'ident':
+        return label_of.get(inner[0].text)
+    return None
+
+
+def _pairs(schema, rel_type):
+    _, item = schema.table(rel_type)
+    if item is None:
+        return None
+    return {(r['source_vertex'].upper(), r['destination_vertex'].upper())
+            for r in item.get('vertex_type_pair_relations') or []}
+
+
+def _connects(pairs, left, right, direction):
+    src, dst = (right, left) if direction == '<-' else (left, right)
+    if direction == '-':
+        return (src.upper(), dst.upper()) in pairs or (dst.upper(), src.upper()) in pairs
+    return (src.upper(), dst.upper()) in pairs
+
+
 def _assignment_valid(pattern, groups, choice, schema):
     """Each relationship's type connects the labels of its endpoints."""
     label_of = {}
@@ -257,9 +328,24 @@ def _merge_arms(bodies, schema):
     if any(x is None for x in split):
         return None
     patterns = [p for p, _ in split]
-    predicates = [render(q) for _, q in split]
-    if len(set(predicates)) != 1 or len({len(p) for p in patterns}) != 1:
+    predicates = [q for _, q in split]
+    if len({len(p) for p in patterns}) != 1 or len({len(q) for q in predicates}) != 1:
         return None
+    # Predicate patterns (e.g. NOT (m)<-[:T]-(:C)) may differ in their
+    # relationship types only, and only where, for each arm, every other
+    # alternative cannot connect that arm's endpoint labels: the union type
+    # then matches exactly the arm's own edges.
+    pred_rels = _predicate_rels(predicates[0])
+    if pred_rels is None:
+        return None
+    pred_slots = {r[0]: r for r in pred_rels}
+    pred_differing = []
+    for i in range(len(predicates[0])):
+        texts = {q[i].text for q in predicates}
+        if len(texts) > 1:
+            if i not in pred_slots:
+                return None
+            pred_differing.append(i)
     first = patterns[0]
     groups = _groups(first)
     if any(g[4] is None or len(g[4]) > 1 for g in groups):
@@ -275,6 +361,23 @@ def _merge_arms(bodies, schema):
         differing.append(i)
     if not differing:
         return None
+    pred_options = {i: sorted({q[i].text for q in predicates}) for i in pred_differing}
+    for pattern, predicate in zip(patterns, predicates):
+        label_of = {}
+        for kind, start, end, var, labels, _ in _groups(pattern):
+            if kind == 'node' and var is not None and labels:
+                label_of[var] = pattern[labels[0]].text
+        for i in pred_differing:
+            _, left, right, direction = pred_slots[i]
+            ends = (_node_label(predicate, left, label_of), _node_label(predicate, right, label_of))
+            if None in ends:
+                return None
+            for other in pred_options[i]:
+                if other == predicate[i].text:
+                    continue
+                pairs = _pairs(schema, other)
+                if pairs is None or _connects(pairs, ends[0], ends[1], direction):
+                    return None
     arms = {tuple(p[i].text for i in differing) for p in patterns}
     if len(arms) != len(patterns):
         return None
@@ -297,8 +400,13 @@ def _merge_arms(bodies, schema):
         new[0].ws = merged[i].ws
         merged[i:i + 1] = new
     out = tokenize('MATCH') + merged
-    if split[0][1]:
-        out += tokenize(' WHERE') + split[0][1]
+    if predicates[0]:
+        predicate = list(predicates[0])
+        for i in sorted(pred_differing, reverse=True):
+            new = tokenize('|:'.join(pred_options[i]))
+            new[0].ws = predicate[i].ws
+            predicate[i:i + 1] = new
+        out += tokenize(' WHERE') + predicate
     return out
 
 
@@ -332,7 +440,13 @@ def merge_label_arms(tokens, schema):
                 classes = None
                 break
             slots = {i for g in groups for i in g[4]}
-            key = (tuple('\0' if i in slots else t.text for i, t in enumerate(pattern)), render(predicate))
+            pred_rels = _predicate_rels(predicate)
+            if pred_rels is None:
+                classes = None
+                break
+            pred_slots = {r[0] for r in pred_rels}
+            key = (tuple('\0' if i in slots else t.text for i, t in enumerate(pattern)),
+                   tuple('\0' if i in pred_slots else t.text for i, t in enumerate(predicate)))
             classes.setdefault(key, []).append(region)
         if not classes or len(classes) == len(chain):
             continue
@@ -360,10 +474,147 @@ def merge_label_arms(tokens, schema):
     return tokens
 
 
+def _split_and(tokens):
+    out, cur, depth = [], [], 0
+    for t in tokens:
+        if t.text in '([{':
+            depth += 1
+        elif t.text in ')]}':
+            depth -= 1
+        if depth == 0 and t.kind == 'ident' and t.upper == 'AND':
+            out.append(cur)
+            cur = []
+            continue
+        cur.append(t)
+    out.append(cur)
+    return [x for x in out if x]
+
+
+def _text(tokens):
+    return ' '.join(t.text for t in tokens)
+
+
+def _anonymous(tokens, fresh):
+    """The pattern with its fresh variables dropped."""
+    return [t for i, t in enumerate(tokens)
+            if not (t.kind == 'ident' and t.text in fresh and i and tokens[i - 1].text in ('(', '['))]
+
+
+def _pattern_variables(tokens):
+    return {tokens[i + 1].text for i, t in enumerate(tokens)
+            if t.text in ('(', '[') and i + 1 < len(tokens) and tokens[i + 1].kind == 'ident'}
+
+
+def _case_split(arms):
+    """The 2^n arms of `count{B, X_S WHERE NOT X_j (j not in S)}` over every
+    subset S of n optional extensions, as one body
+    `MATCH B OPTIONAL MATCH X_1 ... OPTIONAL MATCH X_n`, or None.
+
+    For a row b of B whose extension X_i has |X_i(b)| matches (the fresh
+    variables of each X_i are its own), the OPTIONAL form has
+    prod_i max(1, |X_i(b)|) rows; expanding the product over which X_i are
+    empty gives exactly one arm per subset S: prod_{i in S} |X_i(b)| rows
+    where the others have no match (NOT X_j)."""
+    parsed = []
+    for body in arms:
+        parts = _split_body(body)
+        if parts is None:
+            return None
+        pattern, predicate = parts
+        parsed.append(([p for p in _items(pattern)], _split_and(predicate)))
+    # the arm with no extension: the most negated extensions first
+    for base_parts, conjuncts in sorted(parsed, key=lambda x: -len(x[1])):
+        if not conjuncts or any(c[0].upper != 'NOT' or len(c) < 2 or c[1].text != '(' for c in conjuncts):
+            continue
+        base = [_text(p) for p in base_parts]
+        bound = set().union(*(_pattern_variables(p) for p in base_parts))
+        negated = [_text(c[1:]) for c in conjuncts]
+        n = len(negated)
+        if len(set(negated)) != n or n > 4:
+            continue
+        found, full = {}, None
+        for k, (parts, cs) in enumerate(parsed):
+            texts = [_text(p) for p in parts]
+            if any(texts.count(b) < base.count(b) for b in base):
+                continue
+            extras = list(parts)
+            for b in base:
+                extras.pop([_text(p) for p in extras].index(b))
+            subset = set()
+            for extra in extras:
+                fresh = _pattern_variables(extra) - bound
+                anonymous = _text(_anonymous(extra, fresh))
+                if anonymous not in negated or negated.index(anonymous) in subset:
+                    subset = None
+                    break
+                subset.add(negated.index(anonymous))
+            if subset is None:
+                continue
+            if sorted(_text(c) for c in cs) != sorted('NOT ' + negated[j] for j in range(n) if j not in subset):
+                continue
+            key = frozenset(subset)
+            if key in found:
+                return None
+            found[key] = k
+            if len(subset) == n:
+                full = extras
+        if len(found) != 2 ** n or full is None:
+            continue
+        # fresh variables of different extensions are disjoint and unused elsewhere
+        fresh = [_pattern_variables(x) - bound for x in full]
+        if any(fresh[a] & fresh[b] for a in range(n) for b in range(a + 1, n)):
+            continue
+        order = {}
+        for x in full:
+            order[_text(_anonymous(x, _pattern_variables(x) - bound))] = x
+        body = tokenize('MATCH')
+        for k, p in enumerate(base_parts):
+            if k:
+                body += tokenize(',')
+            body += p
+        for neg in negated:
+            body += tokenize(' OPTIONAL MATCH') + order[neg]
+        return body, set(found.values())
+    return None
+
+
+def optional_cases(tokens):
+    """Adjacent count{} arms forming a case split (see _case_split) as one
+    count{} with OPTIONAL extensions; the other arms of the sum stay."""
+    found = _regions(tokens)
+    chains, chain = [], []
+    for region in found:
+        lo, hi, body, exists = region
+        if not exists and chain and chain[-1][1] + 1 == lo and tokens[lo - 1].text == '+':
+            chain.append(region)
+            continue
+        if len(chain) > 1:
+            chains.append(chain)
+        chain = [] if exists else [region]
+    if len(chain) > 1:
+        chains.append(chain)
+    for chain in reversed(chains):
+        result = _case_split([body for _, _, body, _ in chain])
+        if result is None:
+            continue
+        body, used = result
+        pieces = [tokenize('count {') + body + tokenize(' }')]
+        pieces += [tokens[lo:hi] for k, (lo, hi, _, _) in enumerate(chain) if k not in used]
+        new = []
+        for k, piece in enumerate(pieces):
+            if k:
+                new += tokenize(' +')
+            piece = list(piece)
+            piece[0] = type(piece[0])(piece[0].kind, piece[0].text, ' ')
+            new += piece
+        tokens[chain[0][0]:chain[-1][1]] = new
+    return tokens
+
+
 def hoist(text, schema=None):
     """The statement with its uncorrelated count subqueries as leading
     stages (adjacent label-variant count arms merged first), or None."""
-    tokens = merge_label_arms(tokenize(text.strip().rstrip(';')), schema)
+    tokens = optional_cases(merge_label_arms(tokenize(text.strip().rstrip(';')), schema))
     clauses = _top_clauses(tokens)
     if not clauses or any(word in REJECT for _, word in clauses):
         return None
@@ -376,7 +627,7 @@ def hoist(text, schema=None):
     outer = _bound(outside)
     hoisted = []
     for lo, hi, body, exists in found:
-        parts = _split_body(body)
+        parts = _split_body(body, rest_allowed=True)
         if parts is None or _references(body) & outer:
             continue
         hoisted.append((lo, hi, parts, exists))
@@ -419,7 +670,7 @@ def hoist(text, schema=None):
         replacement[0].ws = ' '
         tokens[lo:hi] = replacement
     stages = []
-    for k, ((_, _, (pattern, predicate), _), name) in enumerate(zip(hoisted, names)):
+    for k, ((_, _, (pattern, predicate, rest), _), name) in enumerate(zip(hoisted, names)):
         pattern = list(pattern)
         nodes = _named_nodes(pattern)
         if nodes:
@@ -430,6 +681,11 @@ def hoist(text, schema=None):
         stage = ('OPTIONAL MATCH ' if k else 'MATCH ') + render(pattern)
         if predicate:
             stage += ' WHERE ' + render(predicate)
-        stage += ' WITH ' + ', '.join(names[:k] + [f'count({witness}) AS {name}'])
+        if rest:
+            stage += ' ' + render(rest)
+        # The first stage's rows are those of its mandatory MATCH (with any
+        # OPTIONAL extensions): count(*) counts them, as count(witness) does.
+        counted = '*' if k == 0 and rest else witness
+        stage += ' WITH ' + ', '.join(names[:k] + [f'count({counted}) AS {name}'])
         stages.append(stage)
     return ' '.join(stages) + ' ' + render(tokens)
