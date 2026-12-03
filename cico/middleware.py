@@ -1148,6 +1148,10 @@ class IndexMiddleware:
         if inline:
             internal = inline_parameters(internal, inline)
         internal = normalize_temporal_comparisons(fold_constants(internal))
+        # OPTIONAL MATCH ... WHERE v IN list: an UNWIND anchor the NeuG
+        # planner can evaluate (optional_membership.py)
+        from .optional_membership import unwind_membership
+        internal = unwind_membership(internal)
         check(internal, self.schema)
         return internal
 

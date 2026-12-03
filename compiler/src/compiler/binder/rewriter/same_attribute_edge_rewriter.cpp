@@ -507,6 +507,20 @@ bool hasPartitionedCountCandidate(const BoundRegularQuery& regular) {
       const auto& count = aggregates[0]->constCast<AggregateFunctionExpression>();
       if (count.getFunction().name == "COUNT" && count.isDistinct()) return true;
     }
+    for (size_t p = 0; p < query->getNumQueryParts(); ++p) {
+      const auto* part = query->getQueryPart(p);
+      if (part->hasUpdatingClause() || !part->hasProjectionBody() || part->getNumReadingClause() == 0 ||
+          part->hasProjectionBodyPredicate()) continue;
+      const auto* last = part->getReadingClause(part->getNumReadingClause() - 1);
+      if (last->getClauseType() != ClauseType::MATCH ||
+          last->constCast<BoundMatchClause>().getMatchClauseType() != MatchClauseType::MATCH) continue;
+      const auto* body = part->getProjectionBody();
+      const auto& aggregates = body->getAggregateExpressions();
+      if (body->isDistinct() || aggregates.size() != 1 || body->getGroupByExpressions().size() < 2 ||
+          aggregates[0]->expressionType != ExpressionType::AGGREGATE_FUNCTION) continue;
+      const auto& count = aggregates[0]->constCast<AggregateFunctionExpression>();
+      if (count.getFunction().name == "COUNT" && count.isDistinct()) return true;
+    }
   }
   return false;
 }
@@ -1325,6 +1339,157 @@ bool rewritePartitionQuery(NormalizedSingleQuery& query, const PartitionIndex& i
   return changed;
 }
 
+Expr makeAggregateOf(const std::string& name, Expr input, const Expr& original,
+                     main::ClientContext& context) {
+  expression_vector children{std::move(input)};
+  std::vector<LogicalType> types;
+  types.push_back(children[0]->getDataType().copy());
+  auto* entry = context.getCatalog()->getFunctionEntry(context.getTransaction(), name);
+  auto function = function::BuiltInFunctionsUtils::matchAggregateFunction(
+      name, types, false, entry->ptrCast<FunctionCatalogEntry>())->copy();
+  std::unique_ptr<function::FunctionBindData> data;
+  if (function.bindFunc) {
+    auto bindInput = function::ScalarBindFuncInput{children, &function, &context, {}};
+    data = function.bindFunc(bindInput);
+  } else {
+    data = std::make_unique<function::FunctionBindData>(LogicalType(function.returnTypeID));
+  }
+  auto result = std::make_shared<AggregateFunctionExpression>(
+      std::move(function), std::move(data), std::move(children), original->getUniqueName());
+  result->setParsedName(original->getParsedName());
+  result->setRawNameVariables(original->getRawNameVariables());
+  if (original->hasAlias()) result->setAlias(original->getAlias());
+  return result;
+}
+
+// CICO: the grouped form of the partitioned distinct count (Neo4j BI4 writes
+// it in a CALL branch):
+//   [UNWIND L AS g] MATCH (g)-...->(m)-...->(k) WITH g, k, count(DISTINCT m)
+// A mandatory MATCH without predicate over exactly the index chain, grouped
+// by its two ends. Under the same LDBC cardinality assumption as the
+// OPTIONAL form, count(DISTINCT m) of a group is the stored count of the
+// carrier edge (g)->(k), which exists exactly when the chain does; every row
+// of a group reads that one edge, so MAX (not SUM) keeps duplicated input
+// rows (an UNWIND of a list with repeats) from changing the value. The inner
+// chain nodes must be new to the MATCH (not bound earlier), so that the
+// MATCH joins nothing but g and k.
+bool rewriteGroupedPartitionQuery(NormalizedSingleQuery& query, const PartitionIndex& index,
+                                  main::ClientContext& context, Binder& binder) {
+  bool changed = false;
+  std::unordered_set<std::string> earlier;  // unique names in scope before part e
+  for (size_t e = 0; e < query.getNumQueryParts(); ++e) {
+    auto* part = query.getQueryPartUnsafe(e);
+    const auto remember = [&]() {
+      if (part->hasProjectionBody())
+        for (const auto& o : part->getProjectionBody()->getProjectionExpressions())
+          earlier.insert(o->getUniqueName());
+    };
+    if (part->hasUpdatingClause() || !part->hasProjectionBody() || part->getNumReadingClause() == 0 ||
+        part->hasProjectionBodyPredicate()) { remember(); continue; }
+    auto* matchClause = part->getReadingClause(part->getNumReadingClause() - 1);
+    if (matchClause->getClauseType() != ClauseType::MATCH) { remember(); continue; }
+    auto& match = matchClause->cast<BoundMatchClause>();
+    auto* body = part->getProjectionBodyUnsafe();
+    const auto groups = body->getGroupByExpressions();
+    const auto aggregates = body->getAggregateExpressions();
+    if (match.getMatchClauseType() != MatchClauseType::MATCH || match.hasPredicate() || match.hasHint() ||
+        body->isDistinct() || groups.size() < 2 || aggregates.size() != 1 ||
+        aggregates[0]->expressionType != ExpressionType::AGGREGATE_FUNCTION) { remember(); continue; }
+    const auto& count = aggregates[0]->constCast<AggregateFunctionExpression>();
+    if (count.getFunction().name != "COUNT" || !count.isDistinct() || count.getNumChildren() != 1) {
+      remember();
+      continue;
+    }
+    std::unordered_set<std::string> scope = earlier;
+    for (idx_t c = 0; c + 1 < part->getNumReadingClause(); ++c) {
+      const auto* clause = part->getReadingClause(c);
+      if (clause->getClauseType() == ClauseType::UNWIND) {
+        scope.insert(clause->constCast<BoundUnwindClause>().getOutExpr()->getUniqueName());
+      } else {
+        scope.clear();
+        scope.insert("\x01not-provable");  // another graph clause: not this shape
+      }
+    }
+    auto* graphs = match.getQueryGraphCollectionUnsafe();
+    if (scope.contains("\x01not-provable") || graphs->getNumQueryGraphs() != 1) { remember(); continue; }
+    auto* graph = graphs->getQueryGraphUnsafe(0);
+    bool done = false;
+    // g and k: two group keys that are nodes of the MATCH; every other key is
+    // bound before it (a value carried from the input row, e.g. the list)
+    std::vector<std::pair<Expr, Expr>> ends;
+    for (const auto& g : groups)
+      for (const auto& k : groups)
+        if (g != k && graph->containsQueryNode(g->getUniqueName()) &&
+            graph->containsQueryNode(k->getUniqueName())) ends.emplace_back(g, k);
+    for (const auto& [g, k] : ends) {
+      if (done) continue;
+      if (std::any_of(groups.begin(), groups.end(), [&](const auto& other) {
+            return other != g && other != k && !scope.contains(other->getUniqueName());
+          })) continue;
+      const auto start = graph->getQueryNode(g->getUniqueName());
+      const auto end = graph->getQueryNode(k->getUniqueName());
+      if (tablesOf(*start) != index.groupTables || tablesOf(*end) != index.keyTables) continue;
+      const auto rels = graph->getQueryRels();
+      if (rels.size() != index.steps.size() || graph->getNumQueryNodes() != index.steps.size() + 1) continue;
+      std::vector<std::shared_ptr<RelExpression>> chain;
+      auto current = start;
+      std::shared_ptr<NodeExpression> countNode;
+      bool ok = true;
+      for (size_t s = 0; s < index.steps.size() && ok; ++s) {
+        std::shared_ptr<RelExpression> chosen;
+        std::shared_ptr<NodeExpression> reached;
+        for (const auto& rel : rels) {
+          if (std::find(chain.begin(), chain.end(), rel) != chain.end()) continue;
+          const auto& step = index.steps[s].step;
+          const auto& from = step.forward ? rel->getSrcNode() : rel->getDstNode();
+          const auto& to = step.forward ? rel->getDstNode() : rel->getSrcNode();
+          if (from->getUniqueName() != current->getUniqueName()) continue;
+          const auto actual = stepOf(*rel, step.forward, *to);
+          if (!actual || !(*actual == step)) continue;
+          chosen = rel;
+          reached = to;
+          break;
+        }
+        if (chosen == nullptr) { ok = false; break; }
+        chain.push_back(chosen);
+        current = reached;
+        if (s + 1 == index.countNode) countNode = current;
+      }
+      if (!ok || current->getUniqueName() != end->getUniqueName() || countNode == nullptr ||
+          !sameName(count.getChild(0), countNode->getUniqueName())) continue;
+      // inner nodes and rels are new here
+      bool fresh = true;
+      for (const auto& node : graph->getQueryNodes())
+        if (node->getUniqueName() != start->getUniqueName() && node->getUniqueName() != end->getUniqueName() &&
+            scope.contains(node->getUniqueName())) fresh = false;
+      for (const auto& rel : rels)
+        if (scope.contains(rel->getUniqueName())) fresh = false;
+      if (!fresh) continue;
+      auto edge = binder.createNonRecursiveQueryRel(
+          "", binder.bindRelTableEntries({index.carrier}), start, end, RelDirectionType::SINGLE);
+      edge->setLeftNode(start);
+      edge->setRightNode(end);
+      QueryGraph rebuilt;
+      rebuilt.addQueryNode(start);
+      rebuilt.addQueryNode(end);
+      rebuilt.addQueryRel(edge);
+      *graph = std::move(rebuilt);
+      const auto original = aggregates[0]->getUniqueName();
+      auto stored = edge->getPropertyExpression(index.column);
+      auto value = makeAggregateOf("MAX", stored, aggregates[0], context);
+      expression_vector projections;
+      for (const auto& o : body->getProjectionExpressions()) projections.push_back(sameName(o, original) ? value : o);
+      body->setProjectionExpressions(std::move(projections));
+      body->setAggregateExpressions({value});
+      ++::neug::binder::committedIndexRewrites, LOG(INFO) << "Successfully applied grouped partitioned distinct count index (assumes LDBC cardinality): "
+                << index.name;
+      changed = done = true;
+    }
+    remember();
+  }
+  return changed;
+}
+
 // ---------------------------------------------------------------------------
 // Shared endpoint key (e.g. LSQB Q3 Person.countryId).
 //
@@ -1818,7 +1983,10 @@ void rewritePartitionedCounts(BoundStatement& statement, main::ClientContext& co
   }
   for (const auto& index : partitions)
     for (size_t q = 0; q < regular.getNumSingleQueries(); ++q)
+    {
       rewritePartitionQuery(*regular.getSingleQueryUnsafe(q), index, context, *binder);
+      rewriteGroupedPartitionQuery(*regular.getSingleQueryUnsafe(q), index, context, *binder);
+    }
 }
 }  // namespace neug::binder
 
