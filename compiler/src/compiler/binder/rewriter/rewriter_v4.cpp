@@ -4740,9 +4740,20 @@ bool RewriterV4::registerAggregateRewriteTargets(
         if (node != nodesIR.nodeUniqNameToPos.end()) {
           const auto matchedNode = nodesIR.nodesInfo[node->second].matchedIdx;
           if (matchedNode >= indexIR.nodesInfo.size()) return false;
+          // COUNT of the NODE carrier's anchor: an anchor bound outside this
+          // clause stays non-null on a null-extended row (COUNT 1, the
+          // carrier 0). Bound first by this OPTIONAL clause (the boundary
+          // loop below rejects a counted identity of any earlier clause), it
+          // is null exactly when the clause null-extends, and each anchor
+          // row of the residual pattern counts its stored COUNT(*) (CICO:
+          // LSQB Q4/Q5 hoisted count stages).
           if (indexInfo.getFillType() == FillEntryType::NODE &&
-              matchedNode == findAnchorInIndexIR(indexInfo)) return false;
-          if (indexInfo.getFillType() == FillEntryType::REL) {
+              matchedNode == findAnchorInIndexIR(indexInfo) &&
+              matchClause.getMatchClauseType() != MatchClauseType::OPTIONAL_MATCH) return false;
+          // Likewise for the endpoints of a REL carrier (same argument as the
+          // NODE anchor above: first bound by this OPTIONAL clause).
+          if (indexInfo.getFillType() == FillEntryType::REL &&
+              matchClause.getMatchClauseType() != MatchClauseType::OPTIONAL_MATCH) {
             if (indexInfo.getSrcNodeUniqueName().empty() ||
                 indexInfo.getDstNodeUniqueName().empty() ||
                 indexIR.nodesInfo[matchedNode].uniqName == indexInfo.getSrcNodeUniqueName() ||

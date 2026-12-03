@@ -1168,15 +1168,20 @@ class IndexMiddleware:
         # it reads more indexes than the best so far.
         #  - product_factoring.py: aggregates over a product of independent
         #    arms, one stage per arm, where a per-anchor index replaces it.
+        #  - uncorrelated_counts.py: uncorrelated COUNT/EXISTS subqueries as
+        #    leading global count stages carried as constants.
         #  - undirected_split.py: a global count over an undirected
         #    relationship as its two directed counts, each reading its
         #    direction's carrier without a run-time stored-direction test.
         from .undirected_split import split
+        from .uncorrelated_counts import hoist
         alternatives = [
             ('product_factoring', lambda: self._factored(internal, types),
              ['independent_arms', 'global_count_sum', 'relationship_inequality_diagonal']),
             ('undirected_split', lambda: split(internal),
              ['global_count', 'orientations_partition_undirected_rows']),
+            ('uncorrelated_counts', lambda: hoist(internal, self.schema),
+             ['uncorrelated_subquery', 'single_row_stages', 'constant_carry']),
         ]
         for rule, make, checks in alternatives:
             text = make()
