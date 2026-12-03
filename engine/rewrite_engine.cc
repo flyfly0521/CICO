@@ -534,11 +534,18 @@ class Engine {
     traceDoc.Parse(trace.data(), trace.size());
     const auto& before = member(traceDoc, "before");
     const auto& after = member(traceDoc, "after");
-    J steps(rapidjson::kArrayType);
+    J steps(rapidjson::kArrayType), online(rapidjson::kArrayType);
     if (const auto& list = member(traceDoc, "steps"); list.IsArray())
-      for (const auto& step : list.GetArray())
-        steps.PushBack(out.str(text(member(member(step, "index"), "name"), "index name")), out.a());
+      for (const auto& step : list.GetArray()) {
+        const auto name = text(member(member(step, "index"), "name"), "index name");
+        steps.PushBack(out.str(name), out.a());
+        if (const auto& rule = member(step, "rule"); rule.IsString() && std::string(rule.GetString()) == "online_weight")
+          online.PushBack(out.str(name), out.a());
+      }
     out.put("index_entries", std::move(steps));
+    // Index reads inside a WSHORTEST weight or recursive predicate: NeuG
+    // applies them to the statement as written (see bound_rewrite_trace.h).
+    out.put("online_entries", std::move(online));
     if (after.IsNull()) throw Failure("trace", "NeuG did not trace a bound statement");
     out.put("changed", J(!(before == after)));
     if (before == after || !prepared->isReadOnly()) return;

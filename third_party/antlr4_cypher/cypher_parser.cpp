@@ -1012,7 +1012,7 @@ void cypherParserInitialize() {
   	2100,2098,1,0,0,0,2100,2101,1,0,0,0,2101,2102,1,0,0,0,2102,2104,5,150,
   	0,0,2103,2105,5,179,0,0,2104,2103,1,0,0,0,2104,2105,1,0,0,0,2105,2106,
   	1,0,0,0,2106,2108,5,2,0,0,2107,2109,5,179,0,0,2108,2107,1,0,0,0,2108,
-  	2109,1,0,0,0,2109,2110,1,0,0,0,2110,2112,3,330,165,0,2111,2113,5,179,
+  	2109,1,0,0,0,2109,2110,1,0,0,0,2110,2112,3,234,117,0,2111,2113,5,179,
   	0,0,2112,2111,1,0,0,0,2112,2113,1,0,0,0,2113,2114,1,0,0,0,2114,2115,5,
   	3,0,0,2115,2123,1,0,0,0,2116,2123,5,133,0,0,2117,2118,5,50,0,0,2118,2119,
   	5,179,0,0,2119,2123,5,133,0,0,2120,2123,5,139,0,0,2121,2123,5,47,0,0,
@@ -12913,8 +12913,8 @@ tree::TerminalNode* CypherParser::NEUG_RecursiveTypeContext::WSHORTEST() {
   return getToken(CypherParser::WSHORTEST, 0);
 }
 
-CypherParser::OC_PropertyKeyNameContext* CypherParser::NEUG_RecursiveTypeContext::oC_PropertyKeyName() {
-  return getRuleContext<CypherParser::OC_PropertyKeyNameContext>(0);
+CypherParser::OC_ExpressionContext* CypherParser::NEUG_RecursiveTypeContext::oC_Expression() {
+  return getRuleContext<CypherParser::OC_ExpressionContext>(0);
 }
 
 tree::TerminalNode* CypherParser::NEUG_RecursiveTypeContext::ALL() {
@@ -12996,7 +12996,7 @@ CypherParser::NEUG_RecursiveTypeContext* CypherParser::nEUG_RecursiveType() {
         match(CypherParser::SP);
       }
       setState(2110);
-      oC_PropertyKeyName();
+      oC_Expression();
       setState(2112);
       _errHandler->sync(this);
 

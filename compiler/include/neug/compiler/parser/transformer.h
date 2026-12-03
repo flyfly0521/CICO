@@ -49,6 +49,7 @@ class PatternElement;
 class NodePattern;
 class PatternElementChain;
 class RelPattern;
+struct RecursiveRelPatternInfo;
 struct ParsedCaseAlternative;
 struct BaseScanSource;
 struct JoinHintNode;
@@ -168,6 +169,8 @@ class Transformer {
   std::string transformNodeLabel(CypherParser::OC_NodeLabelContext& ctx);
   std::string transformLabelName(CypherParser::OC_LabelNameContext& ctx);
   std::string transformRelTypeName(CypherParser::OC_RelTypeNameContext& ctx);
+  void transformWeightArgument(CypherParser::OC_ExpressionContext& ctx,
+                               RecursiveRelPatternInfo& info);
 
   // Transform expression.
   std::unique_ptr<ParsedExpression> transformExpression(

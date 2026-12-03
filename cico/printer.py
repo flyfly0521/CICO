@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 
 from .dialects import Dialect, get_dialect
+from .canonical import inline_hidden_aggregates
 from .errors import Unsupported
 
 INTERNAL_ID = '_ID'
@@ -22,6 +23,9 @@ class Printed:
     entity_names: dict = field(default_factory=dict)  # entity uid -> printed variable name
     parts: list = field(default_factory=list)         # QueryPart texts (single query only)
     restored_names: dict = field(default_factory=dict)  # final RETURN item index -> original column name
+    # (single query index, part index) -> the names the printer gave a
+    # binder-synthesised WITH whose items carried none
+    generated_names: dict = field(default_factory=dict)
 
 
 def is_entity_ref(e):
@@ -113,6 +117,7 @@ class Printer:
         self.final_with = final_with
         self.output_names = [re.sub(r'^_\d+_', '', name) for name, _ in output_columns or []]
         self.restored_names = {}
+        self.generated_names = {}
         if not statement or statement.get('unsupported') or statement.get('statement_type') != 0:
             raise Unsupported('non-query statement')
         if statement.get('pre_parts') or statement.get('pre_expressions') or statement.get('post_query'):
@@ -138,7 +143,10 @@ class Printer:
         singles = statement.get('single_queries') or []
         if not singles:
             raise Unsupported('empty query')
-        texts = [self._single(s) for s in singles]
+        texts = []
+        for index, single in enumerate(singles):
+            self.single_index = index
+            texts.append(self._single(single))
         flags = statement.get('union_all') or []
         if final_with and len(texts) > 1:
             raise Unsupported('UNION source cannot be continued')
@@ -148,7 +156,8 @@ class Printer:
         for flag, text in zip(flags, texts[1:]):
             out += (' UNION ALL ' if flag else ' UNION ') + text
         parts = self.part_texts if len(texts) == 1 else []
-        return Printed(self.dialect.finish(out), dict(self.names), parts, dict(self.restored_names))
+        return Printed(self.dialect.finish(out), dict(self.names), parts, dict(self.restored_names),
+                       dict(self.generated_names))
 
     def _single(self, single):
         parts = single.get('parts') or []
@@ -156,8 +165,10 @@ class Printer:
             raise Unsupported('query without parts')
         self.alias_of = {}
         self.declared = set()
-        self.part_texts = [self._part(p, i == len(parts) - 1 and not getattr(self, 'final_with', False))
-                           for i, p in enumerate(parts)]
+        self.part_texts = []
+        for i, p in enumerate(parts):
+            self.part_index = i
+            self.part_texts.append(self._part(p, i == len(parts) - 1 and not getattr(self, 'final_with', False)))
         return ' '.join(self.part_texts)
 
     def _part(self, part, last):
@@ -316,25 +327,48 @@ class Printer:
 
     # --------------------------------------------------------- projection
     def _projection(self, projection, predicate, last):
+        projection = inline_hidden_aggregates(projection, self.alias_of)
         expressions = projection.get('expressions') or []
         names = projection.get('names') or []
         if not names and expressions and all(is_entity_ref(e) for e in expressions):
             # Binder-synthesised WITH (e.g. the variadic anchor split's
             # `WITH DISTINCT message`) carries no names; entities keep theirs.
             names = [self.names.get(e['entity']) for e in expressions]
+        elif not names and expressions and not last:
+            # A binder-synthesised WITH over other items too (a rewrite's
+            # `WITH DISTINCT person1.id, person2`): Cypher needs an alias for
+            # each expression item. The verification guard compares the
+            # selected statement with these names (Printed.generated_names).
+            taken = set(self.names.values()) | set(self.alias_of.values())
+            names = []
+            for e in expressions:
+                if is_entity_ref(e):
+                    names.append(self.names.get(e['entity']))
+                    continue
+                counter = len(names) + 1
+                while f'cico_w{counter}' in taken:
+                    counter += 1
+                taken.add(f'cico_w{counter}')
+                names.append(f'cico_w{counter}')
+            self.generated_names[(getattr(self, 'single_index', 0), getattr(self, 'part_index', 0))] = names
         if not expressions or len(names) != len(expressions):
             raise Unsupported('projection names')
         self._check_grouping(projection)
-        items, new_alias = [], {}
+        items, new_alias, projected_entities = [], {}, set()
         originals = getattr(self, 'output_names', None) or []
         single = len((getattr(self, 'statement', None) or {}).get('single_queries') or []) == 1
         if not (last and single and len(originals) == len(expressions)):
             originals = [None] * len(expressions)
         for position, (e, name, original) in enumerate(zip(expressions, names, originals)):
             if is_entity_ref(e):
-                if self.names.get(e['entity']) != name:
+                own = self.names.get(e['entity'])
+                if own != name and (last or own is None or own in projected_entities):
+                    # A renamed entity is referenced by its uid afterwards, so
+                    # an intermediate WITH may keep the entity's own name; the
+                    # final RETURN's column name, or a second copy, may not.
                     raise Unsupported('graph entity projected under a different name')
-                items.append(self.dialect.ident(name))
+                projected_entities.add(own)
+                items.append(self.dialect.ident(own))
                 continue
             text = self.expr(e)
             if not name:

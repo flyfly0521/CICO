@@ -33,6 +33,7 @@
 #include "neug/compiler/function/list/vector_list_functions.h"
 #include "neug/compiler/function/parallel_weighted_shortest_path_function.h"
 #include "neug/compiler/function/path/vector_path_functions.h"
+#include "neug/compiler/function/pattern/pattern_agg_function.h"
 #include "neug/compiler/function/schema/vector_node_rel_functions.h"
 #include "neug/compiler/function/sequence/sequence_functions.h"
 #include "neug/compiler/function/show_indexes_function.h"
@@ -132,6 +133,7 @@ FunctionCollection* FunctionCollection::getFunctions() {
       SCALAR_FUNCTION(IsTrailFunction),
       SCALAR_FUNCTION(IsACyclicFunction),
       REWRITE_FUNCTION(LengthFunction),
+      SCALAR_FUNCTION(PatternAggFunction),
 
       AGGREGATE_FUNCTION(CountStarFunction),
       AGGREGATE_FUNCTION(CountFunction),

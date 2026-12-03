@@ -420,7 +420,7 @@ nEUG_RecursiveDetail
     : '*' ( SP? nEUG_RecursiveType)? ( SP? oC_RangeLiteral )? ( SP? nEUG_RecursiveComprehension )? ;
 
 nEUG_RecursiveType
-    : (ALL SP)? WSHORTEST SP? '(' SP? oC_PropertyKeyName SP? ')'
+    : (ALL SP)? WSHORTEST SP? '(' SP? oC_Expression SP? ')'
         | SHORTEST
         | ALL SP SHORTEST
         | TRAIL

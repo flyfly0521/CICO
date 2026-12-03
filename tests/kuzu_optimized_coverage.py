@@ -105,6 +105,11 @@ def index_parameters(workload, key):
         raw = W.parameters(workload, path, '$startDate $endDate')
     else:
         raw = query_params(workload, path)
+        if not raw and system_dir() != 'NeuG':
+            # The system's text of the owning query may carry no parameters
+            # (Kuzu bi-15 reads a precomputed weight); sample 0 is shared, so
+            # derive them from the NeuG text, which states the window.
+            raw = query_params(workload, W.DOCS / 'NeuG/queries/baseline' / workload / f'{name}.cypher')
     p = dict(raw)
     if key == 'bi2':        # Kuzu bi2: [date, date+100d), [date+100d, date+200d)
         p.update(windowStart=raw['date'], windowMid=raw['date'] + 100 * DAY, windowEnd=raw['date'] + 200 * DAY)

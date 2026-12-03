@@ -36,6 +36,7 @@
 #include "neug/compiler/binder/rewriter/partial_count_rewriter.h"
 #include "neug/compiler/binder/rewriter/distinct_count_partition_normalizer.h"
 #include "neug/compiler/binder/rewriter/filtered_count_normalizer.h"
+#include "neug/compiler/binder/rewriter/same_attribute_edge_rewriter.h"
 #include "neug/compiler/binder/rewriter/match_clause_pattern_label_rewriter.h"
 #include "neug/compiler/binder/rewriter/normalized_query_part_match_rewriter.h"
 #include "neug/compiler/binder/rewriter/with_clause_projection_rewriter.h"
@@ -112,6 +113,14 @@ class BooleanPredicateNormalizer final : public BoundStatementVisitor {
 
 void BoundStatementRewriter::rewrite(BoundStatement& boundStatement,
                                      main::ClientContext& clientContext, Binder* binder) {
+  // Source query binding can recursively invoke this method. The outer timer
+  // already includes those calls, so log only the outermost rewrite.
+  static thread_local uint32_t rewriteDepth = 0;
+  struct RewriteDepthGuard {
+    uint32_t& depth;
+    explicit RewriteDepthGuard(uint32_t& depth) : depth(depth) { ++depth; }
+    ~RewriteDepthGuard() { --depth; }
+  } depthGuard(rewriteDepth);
   BoundRewriteTraceQueryScope traceScope(boundStatement, clientContext);
   //   auto withClauseProjectionRewriter = WithClauseProjectionRewriter();
   //   withClauseProjectionRewriter.visitUnsafe(boundStatement);
@@ -137,18 +146,27 @@ void BoundStatementRewriter::rewrite(BoundStatement& boundStatement,
     return;
   }
 
+  const auto* profileEnv = std::getenv("NEUG_PROFILE_INDEX_REWRITE");
+  const auto profileIndexRewrite =
+      profileEnv != nullptr && std::string_view(profileEnv) == "1";
+  const auto rewriteStarted = std::chrono::steady_clock::now();
+
   // Computation prefixes use the same explicit replay cursor as local V4
   // substitutions. Partial counts remain in the independently prepared legacy
   // route until that pass can account for every substitution in the cursor.
   if (binder != nullptr) binder->resetIndexRewriteApplied();
+  if (rewriteDepth == 1) resetBoundFillSources();
+  // Edge subsets keep every original clause, so later passes still see
+  // (and may rewrite) the attribute paths that prove them.
+  rewritePartitionedCounts(boundStatement, clientContext, binder);
+  rewriteSameAttributeEdges(boundStatement, clientContext, binder);
+  rewriteDistinctEndpointPaths(boundStatement, clientContext, binder);
+  rewriteSharedEndpointKeys(boundStatement, clientContext, binder);
   rewriteComputationPrefixes(boundStatement, clientContext, binder);
   if (binder == nullptr || !binder->hasIndexRewriteReplay()) {
     rewritePartialCounts(boundStatement, clientContext, binder);
   }
   RewriterV4 rewriter(&clientContext, binder);
-  const auto* profileEnv = std::getenv("NEUG_PROFILE_INDEX_REWRITE");
-  const auto profileIndexRewrite =
-      profileEnv != nullptr && std::string_view(profileEnv) == "1";
   // Expose per-anchor DISTINCT counts and filtered OPTIONAL counts to FILL
   // COUNT reads; restore unconsumed normalizations in reverse order.
   const auto distinctPartitions =
@@ -162,7 +180,6 @@ void BoundStatementRewriter::rewrite(BoundStatement& boundStatement,
     predicateNormalizer.visitUnsafe(boundStatement);
     return;
   }
-  const auto rewriteStarted = std::chrono::steady_clock::now();
   rewriter.visitUnsafe(boundStatement);
   restoreUnusedFilteredCounts(filteredCounts);
   restoreUnusedDistinctCountPartitions(distinctPartitions);
@@ -171,9 +188,11 @@ void BoundStatementRewriter::rewrite(BoundStatement& boundStatement,
                              std::chrono::steady_clock::now() - rewriteStarted)
                              .count();
   const auto* label = std::getenv("NEUG_INDEX_REWRITE_PROFILE_LABEL");
-  LOG(INFO) << "NEUG_INDEX_REWRITE_PROFILE label="
-            << (label == nullptr ? "unlabeled" : label)
-            << " elapsed_us=" << elapsedUs;
+  if (rewriteDepth == 1) {
+    LOG(INFO) << "NEUG_INDEX_REWRITE_PROFILE label="
+              << (label == nullptr ? "unlabeled" : label)
+              << " elapsed_us=" << elapsedUs;
+  }
 }
 
 }  // namespace binder

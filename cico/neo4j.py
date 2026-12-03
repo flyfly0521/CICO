@@ -672,7 +672,12 @@ class Neo4jFrontend:
                         if self._edge_into_path_start(a, b):
                             continue
                         raise Unsupported('relationship uniqueness involving a variable-length relationship')
-                    if self._may_share(a, b, unequal):
+                    # In a mandatory MATCH the part's later mandatory filters
+                    # also hold: a pair of relationships whose endpoints they
+                    # keep apart (BI17: forum1 <> forum2 for the two
+                    # CONTAINER_OF edges) never binds one edge on a kept row.
+                    known = unequal | facts.get(part, ([], set()))[1] if word == 'MATCH' else unequal
+                    if self._may_share(a, b, known):
                         pairs.append((a, b))
             if not pairs:
                 continue
@@ -1301,7 +1306,19 @@ class Neo4jFrontend:
         options = [((a['src'], b['src'], a['src_t'], b['src_t']), (a['dst'], b['dst'], a['dst_t'], b['dst_t']))]
         if not (a['directed'] and b['directed']):
             options.append(((a['src'], b['dst'], a['src_t'], b['dst_t']), (a['dst'], b['src'], a['dst_t'], b['src_t'])))
-        return not all(impossible(*p) or impossible(*q) for p, q in options)
+        for p, q in options:
+            if impossible(*p) or impossible(*q):
+                continue
+            # Reusing an undirected edge in a two-hop walk can equate both
+            # outer endpoints through the shared middle node. Check the
+            # equalities together, including that transitive consequence.
+            first = {v for v in p[:2] if v is not None}
+            second = {v for v in q[:2] if v is not None}
+            merged = first | second
+            if first & second and any(pair <= merged for pair in unequal):
+                continue
+            return True
+        return False
 
     def _collect_var_tables(self, tokens):
         found = {}

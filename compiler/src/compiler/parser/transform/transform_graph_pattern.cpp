@@ -96,6 +96,24 @@ PatternElementChain Transformer::transformPatternElementChain(
       transformNodePattern(*ctx.oC_NodePattern()));
 }
 
+// A bare identifier keeps the historical reading, where the argument names an
+// edge property. Anything else is carried as a general expression that is
+// evaluated per edge during path expansion.
+void Transformer::transformWeightArgument(
+    CypherParser::OC_ExpressionContext& ctx, RecursiveRelPatternInfo& info) {
+  auto* start = ctx.getStart();
+  auto* stop = ctx.getStop();
+  if (start != nullptr && stop != nullptr &&
+      start->getTokenIndex() == stop->getTokenIndex()) {
+    auto text = start->getText();
+    info.weightPropertyName = (text.size() > 2 && text.front() == '`')
+                                  ? text.substr(1, text.size() - 2)
+                                  : text;
+    return;
+  }
+  info.weightExpression = transformExpression(ctx);
+}
+
 RelPattern Transformer::transformRelationshipPattern(
     CypherParser::OC_RelationshipPatternContext& ctx) {
   auto relDetail = ctx.oC_RelationshipDetail();
@@ -136,15 +154,15 @@ RelPattern Transformer::transformRelationshipPattern(
       if (recursiveType->ALL()) {
         if (recursiveType->WSHORTEST()) {
           relType = QueryRelType::ALL_WEIGHTED_SHORTEST;
-          recursiveInfo.weightPropertyName =
-              transformPropertyKeyName(*recursiveType->oC_PropertyKeyName());
+          transformWeightArgument(*recursiveType->oC_Expression(),
+                                  recursiveInfo);
         } else {
           relType = QueryRelType::ALL_SHORTEST;
         }
       } else if (recursiveType->WSHORTEST()) {
         relType = QueryRelType::WEIGHTED_SHORTEST;
-        recursiveInfo.weightPropertyName =
-            transformPropertyKeyName(*recursiveType->oC_PropertyKeyName());
+        transformWeightArgument(*recursiveType->oC_Expression(),
+                                recursiveInfo);
       } else if (recursiveDetail->nEUG_RecursiveType()->SHORTEST()) {
         relType = QueryRelType::SHORTEST;
       } else if (recursiveDetail->nEUG_RecursiveType()->TRAIL()) {

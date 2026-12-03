@@ -108,11 +108,14 @@ void Optimizer::optimize(
     // ownership (multiple occurrences of the same label), so the anchored
     // compile skips both fusion rules and keeps the pattern identities.
     if (!preservePatternIdentities) {
-      auto expandGetVFusion = ExpandGetVFusion(context->getCatalog());
-      expandGetVFusion.rewrite(plan);
-
       auto flatJoinToExpandOptimizer = FlatJoinToExpandOptimizer();
       flatJoinToExpandOptimizer.rewrite(plan);
+
+      // Flattening exposes filters behind WITH/DISTINCT. Push them while
+      // vertex and edge operators still have distinct identities.
+      filterPushDownPattern.rewrite(plan);
+      auto expandGetVFusion = ExpandGetVFusion(context->getCatalog());
+      expandGetVFusion.rewrite(plan);
     }
 
     auto commonPatternReuseOptimizer = CommonPatternReuseOptimizer(context);

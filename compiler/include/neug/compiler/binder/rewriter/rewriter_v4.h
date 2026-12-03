@@ -59,14 +59,38 @@ class RewriterV4 final : public BoundStatementVisitor {
   bool completeAggregateInputIsClosed = false;
   size_t committedMatchRewrites = 0;
   bool completePairDistinctCountCandidate = false;
+  // A complete node COUNT proved over joined input rows: substitute SUM.
+  bool completeNodeCountRowsCandidate = false;
   bool aggregateEndpointPresenceOnlyCandidate = false;
   // Scoped to one regular-query visit; never reuse a source proof across
   // catalog updates, contexts, or differently typed FILL entries.
   std::unordered_map<const catalog::FillIndexAuxInfo*, bool> nodePresenceSetSourceProofs;
+  // Recursive OPTIONAL substitutions share one transaction-visible schema.
+  std::optional<std::string> optionalPresenceSchemaSnapshot;
   bool provesNodePresenceSetSourceCached(const catalog::FillIndexAuxInfo& info);
   std::unordered_map<const catalog::FillIndexAuxInfo*, bool> endpointSetSourceProofs;
   bool provesSingleStageEndpointSetSourceCached(const catalog::FillIndexAuxInfo& info);
+  std::unordered_map<const catalog::FillIndexAuxInfo*, bool> aggregateEndpointSetSourceProofs;
+  bool provesAggregateEndpointSetSourceCached(const catalog::FillIndexAuxInfo& info);
+  std::unordered_map<const catalog::FillIndexAuxInfo*, bool> projectionRowSourceProofs;
+  bool provesProjectionRowSourceCached(const catalog::FillIndexAuxInfo& info);
   bool tryRewriteCompleteAggregate(NormalizedSingleQuery& query);
+  bool tryRewriteIndexedAggregateSet(NormalizedSingleQuery& query);
+  bool tryRewriteFixedAnchorPipeline(NormalizedSingleQuery& query);
+  bool tryRewriteCarrierPairCount(NormalizedSingleQuery& query);
+  bool tryRewriteExcludedEndpointCount(NormalizedSingleQuery& query);
+  bool tryRewriteOptionalCountPresence(NormalizedSingleQuery& query);
+  bool tryRewriteDistinctPresenceFilter(NormalizedSingleQuery& query);
+  // A committed FILL count rewrite pins its plan to the fill node: the
+  // presence conjunct then prunes that first scan. Later index passes may
+  // still mutate the clause graph, so the hint is resolved against the final
+  // graph at the end of the visit.
+  struct FillAnchorHintRequest {
+    std::shared_ptr<Expression> presencePredicate;
+    std::shared_ptr<NodeExpression> anchor;
+  };
+  std::vector<FillAnchorHintRequest> pendingFillAnchorHints;
+  void applyPendingFillAnchorHints(NormalizedSingleQuery& query);
   struct PropertyRewriteTarget {
     std::string newVarUniqueName;
     std::string newVarRawName;
@@ -82,11 +106,24 @@ class RewriterV4 final : public BoundStatementVisitor {
     // A public COUNT(*) supplies removed-row multiplicity for SUM/COUNT, or
     // source presence for MIN/MAX/COUNT(DISTINCT). Preserve the retained operand.
     std::shared_ptr<Expression> countAggregateOperand;
+    // The original CASE supplies the condition and zero branch. Its true
+    // branch is replaced by the stored SUM over the retained anchor's rows.
+    std::shared_ptr<Expression> conditionalSumOperand;
   };
 
   struct FillTableContext {
     catalog::TableCatalogEntry* entry;
     table_id_t tableID;
+  };
+
+  struct RelationshipInequalityCompensation {
+    std::shared_ptr<Expression> predicate;
+    std::shared_ptr<NodeExpression> anchor;
+    std::shared_ptr<RelExpression> removedEdge;
+    std::shared_ptr<RelExpression> retainedEdge;
+    std::string countColumn;
+    std::unordered_set<std::string> nonNullProperties;
+    expression_vector overlapFilters;
   };
 
   struct IndexRewriteCandidate {
@@ -96,6 +133,7 @@ class RewriterV4 final : public BoundStatementVisitor {
     QueryGraph* queryGraph;
     bool weightedRecursiveRelCoverageOnly = false;
     bool splitRelAnchor = false;
+    std::optional<RelationshipInequalityCompensation> relationshipCompensation;
   };
 
   struct AggregateIndexGroup {
@@ -139,6 +177,12 @@ class RewriterV4 final : public BoundStatementVisitor {
       BoundMatchClause& matchClause,
       const catalog::FillIndexAuxInfo& indexInfo,
       const common::PatternIR& matchedIndexIR) const;
+  std::optional<RelationshipInequalityCompensation> proveRelationshipInequalityCompensation(
+      const std::shared_ptr<Expression>& predicate, BoundMatchClause& matchClause,
+      const PatternIR& nodesIR, const IndexRewriteCandidate& candidate) const;
+  bool validateRelationshipCompensationTargets(
+      const RelationshipInequalityCompensation& compensation,
+      const catalog::FillIndexAuxInfo& info, const BoundProjectionBody& projection) const;
   bool validateRewriteCandidate(BoundMatchClause& matchClause,
                                 NormalizedQueryPart& queryPart,
                                 PatternIR& nodesIR,
@@ -147,7 +191,8 @@ class RewriterV4 final : public BoundStatementVisitor {
   void rewritePropertyExpression(catalog::IndexCatalogEntry* entry);
   void applyIndexExpressionRewrites(catalog::IndexCatalogEntry* entry,
                                     BoundMatchClause& matchClause,
-                                    NormalizedQueryPart& queryPart);
+                                    NormalizedQueryPart& queryPart,
+      const RelationshipInequalityCompensation* compensation);
   void rewriteReferencesFromPreviousQueryPart(NormalizedQueryPart& queryPart);
 
   bool validateProjectionExpressionForIndexRewrite(
@@ -195,13 +240,17 @@ class RewriterV4 final : public BoundStatementVisitor {
                            IndexRewriteCandidate& candidate);
   void nodeIndexRewrite(NormalizedQueryPart& queryPart, BoundMatchClause& matchClause,
                         PatternIR& nodesIR, catalog::IndexCatalogEntry& indexEntry,
-                        QueryGraph& matchedGraph);
+                        QueryGraph& matchedGraph, bool hasAdjustedRowCount);
   void relIndexRewrite(NormalizedQueryPart& queryPart, BoundMatchClause& matchClause, PatternIR& nodesIR, catalog::IndexCatalogEntry& indexEntry);
   void variadicRelIndexRewrite(NormalizedQueryPart& queryPart, BoundMatchClause& matchClause, PatternIR& nodesIR, catalog::IndexCatalogEntry& indexEntry);
   void stageSelectiveVariadicAnchorSplit(
       NormalizedQueryPart& queryPart, BoundMatchClause& matchClause,
       QueryGraph& queryGraph, const std::shared_ptr<RelExpression>& bridgeRel);
 
+  bool tryAddRecursiveEndpointGuard(BoundMatchClause& matchClause,
+      NormalizedQueryPart& queryPart, common::PatternIR& nodesIR,
+      IndexRewriteCandidate& candidate,
+      const std::vector<FillTableContext>* partitions = nullptr);
   void tryRewriteMatchClause(BoundMatchClause& matchClause, NormalizedQueryPart& queryPart);
   bool tryRewriteIndependentNodePresence(
       BoundMatchClause& matchClause, NormalizedQueryPart& queryPart,
@@ -239,6 +288,8 @@ class RewriterV4 final : public BoundStatementVisitor {
   std::unordered_set<std::string> projectionPredicateAnchorNodes;
   std::unordered_map<std::string, std::shared_ptr<Expression>> expressionsToRewrite;
   std::unordered_map<const Expression*, PropertyRewriteTarget> propertyRewriteTargets;
+  // Failed aggregate template matches are stable within one candidate proof.
+  std::unordered_set<const Expression*> aggregateTemplateDeclines;
   // Additional physical tables covered by one logical multi-label node
   // aggregate rewrite. The selected index entry remains the primary table.
   std::vector<FillTableContext> additionalFillTables;

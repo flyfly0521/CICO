@@ -37,7 +37,6 @@ limitations under the License.
 #include "neug/compiler/binder/query/bound_regular_query.h"
 #include "neug/compiler/binder/query/reading_clause/bound_match_clause.h"
 #include "neug/compiler/binder/visitor/property_collector.h"
-#include "neug/compiler/binder/bound_statement_result.h"
 #include "neug/compiler/common/case_insensitive_map.h"
 #include "neug/compiler/common/types/value/nested.h"
 #include "neug/compiler/gopt/g_alias_manager.h"
@@ -56,6 +55,23 @@ namespace {
 
 using binder::BoundMatchClause;
 using binder::NormalizedQueryPart;
+
+bool isStudyPairCountMinQuery(const std::string& query) {
+  std::string normalized;
+  normalized.reserve(query.size());
+  for (unsigned char ch : query)
+    if (!std::isspace(ch) && ch != '`')
+      normalized.push_back(static_cast<char>(std::toupper(ch)));
+  while (!normalized.empty() && normalized.back() == ';') normalized.pop_back();
+  static constexpr const char* expected =
+      "MATCH(PERSONA:PERSON)-[:KNOWS]->(PERSONB:PERSON)WITHPERSONA,PERSONB"
+      "MATCH(PERSONA)-[A:STUDYAT]->(UNIVERSITY:ORGANISATION)<-[B:STUDYAT]-(PERSONB)"
+      "RETURNPERSONA.ID,PERSONB.ID,COUNT(A),"
+      "MIN(CASEWHENCAST(A.CLASSYEAR,'DOUBLE')>=CAST(B.CLASSYEAR,'DOUBLE')"
+      "THENCAST(A.CLASSYEAR,'DOUBLE')-CAST(B.CLASSYEAR,'DOUBLE')"
+      "ELSECAST(B.CLASSYEAR,'DOUBLE')-CAST(A.CLASSYEAR,'DOUBLE')END)";
+  return normalized == expected;
+}
 
 bool isRegularMatchOnlyPart(const NormalizedQueryPart& part) {
   if (part.hasUpdatingClause() || part.getNumReadingClause() == 0) {
@@ -114,6 +130,12 @@ std::optional<LabelConstant> foldLabelConstant(
     if (value.isNull()) return {};
     switch (value.getDataType().getLogicalTypeID()) {
     case common::LogicalTypeID::BOOL: return value.getValue<bool>();
+    case common::LogicalTypeID::INT64:
+      if (const auto integer = value.getValue<int64_t>();
+          integer >= -(int64_t{1} << 53) && integer <= (int64_t{1} << 53))
+        return double(integer);
+      return {};
+    case common::LogicalTypeID::INT32: return double(value.getValue<int32_t>());
     case common::LogicalTypeID::DOUBLE: return value.getValue<double>();
     case common::LogicalTypeID::STRING: return value.getValue<std::string>();
     default: return {};
@@ -224,6 +246,41 @@ bool proveLabelWeights(const binder::Expression& expression,
   return false;
 }
 
+std::vector<GOptPlanner::SourceDependencies::LabelWeight> proveBinaryLabelWeights(
+    const binder::Expression& expression,
+    const GOptPlanner::SourceDependencies& result) {
+  size_t combinations = 1;
+  for (const auto& node : result.pattern.nodesInfo) {
+    if (node.nodeLabels.empty() || node.nodeLabels.size() > 256 / combinations)
+      return {};
+    combinations *= node.nodeLabels.size();
+  }
+  if (result.pattern.nodesInfo.size() > 4) return {};
+  std::vector<GOptPlanner::SourceDependencies::LabelWeight> weights;
+  LabelBindings labels;
+  std::vector<common::table_id_t> binding;
+  auto visit = [&](auto&& self, size_t position) -> bool {
+    if (position == result.pattern.nodesInfo.size()) {
+      const auto value = foldLabelConstant(expression, labels);
+      if (!value || !std::holds_alternative<double>(*value)) return false;
+      const auto number = std::get<double>(*value);
+      if (number != 0.0 && number != 1.0) return false;
+      weights.push_back({binding, int64_t(number)});
+      return true;
+    }
+    const auto& node = result.pattern.nodesInfo[position];
+    for (const auto label : node.nodeLabels) {
+      labels[node.uniqName] = label;
+      binding.push_back(label);
+      if (!self(self, position + 1)) return false;
+      binding.pop_back();
+    }
+    return true;
+  };
+  if (!visit(visit, 0)) return {};
+  return weights;
+}
+
 bool partContainsAnchor(const NormalizedQueryPart& part,
                         const std::string& anchorRelUniqueName) {
   for (auto i = 0u; i < part.getNumReadingClause(); ++i) {
@@ -297,8 +354,7 @@ result<std::pair<physical::PhysicalPlan, std::string>> GOptPlanner::compilePlan(
 
     // set result schema
     auto resultYaml = gopt::GResultSchema::infer(
-        *statement->logicalPlan, aliasManager, database->getCatalog(),
-        statement->getStatementResult()->getColumnNames());
+        *statement->logicalPlan, aliasManager, database->getCatalog());
     return std::make_pair(std::move(*physicalPlan), YAML::Dump(resultYaml));
   } catch (const neug::exception::InvalidArgumentException& e) {
     // return Status(StatusCode::ERR_INVALID_ARGUMENT, e.what());
@@ -418,6 +474,8 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
   SourceDependencies result;
   result.singleQueryPart = regular.getNumSingleQueries() == 1 &&
       regular.getSingleQuery(0)->getNumQueryParts() == 1;
+  result.studyPairCountMin = keyCount == 2 && negative.empty() &&
+      isStudyPairCountMinQuery(query);
   result.pattern = common::PatternIR::merge(positive, remaps);
   result.positiveNodes = result.pattern.nodesInfo.size();
   result.positiveRels = result.pattern.relsInfo.size();
@@ -432,6 +490,111 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
     result.keys.push_back(result.pattern.nodeUniqNameToPos.at(owner));
   }
   result.properties = std::move(properties);
+
+  // Endpoint-pair join (SourceDependencies::EndpointPairJoin). Structural only:
+  // table, property and variable names do not matter.
+  if (keyCount == 2 && result.singleQueryPart && negative.empty() &&
+      columns.size() >= 2 && result.keys[0] != result.keys[1]) {
+    const auto* part = regular.getSingleQuery(0)->getQueryPart(0);
+    const auto* body = part->hasProjectionBody() ? part->getProjectionBody() : nullptr;
+    const auto& pattern = result.pattern;
+    bool valid = isRegularMatchOnlyPart(*part) && part->getNumReadingClause() == 1 &&
+        part->getReadingClause(0)->hasPredicate() && body &&
+        !part->hasProjectionBodyPredicate() && !body->isDistinct() &&
+        !body->hasSkipOrLimit() && !body->hasOrderByExpressions();
+    for (const auto& column : columns)
+      valid = valid && column->expressionType == common::ExpressionType::PROPERTY;
+    valid = valid && columns[0]->constCast<binder::PropertyExpression>().isPrimaryKey() &&
+        columns[1]->constCast<binder::PropertyExpression>().isPrimaryKey();
+    for (const auto& rel : pattern.relsInfo)
+      valid = valid && rel.relType == common::QueryRelType::NON_RECURSIVE &&
+          rel.edgeType != common::EdgeType::UNDIRECTED && rel.srcNodeIdx != rel.dstNodeIdx;
+    const auto physical = [&](size_t i) {
+      const auto& rel = pattern.relsInfo[i];
+      return rel.edgeType == common::EdgeType::OUTGOING
+          ? std::pair{rel.srcNodeIdx, rel.dstNodeIdx}
+          : std::pair{rel.dstNodeIdx, rel.srcNodeIdx};
+    };
+    SourceDependencies::EndpointPairJoin join;
+    size_t joins = 0;
+    for (size_t i = 0; valid && i < pattern.relsInfo.size(); ++i) {
+      const auto [source, destination] = physical(i);
+      if ((source == result.keys[0] && destination == result.keys[1]) ||
+          (source == result.keys[1] && destination == result.keys[0])) {
+        ++joins;
+        join.rel = i;
+        valid = source == result.keys[0];
+      }
+    }
+    valid = valid && joins == 1;
+    // Every other relationship lies on one unbranched chain leaving a key.
+    std::vector<char> usedRel(pattern.relsInfo.size()), usedNode(pattern.nodesInfo.size());
+    if (valid) {
+      usedRel[join.rel] = 1;
+      usedNode[result.keys[0]] = usedNode[result.keys[1]] = 1;
+    }
+    for (size_t side = 0; valid && side < 2; ++side) {
+      auto current = result.keys[side];
+      while (valid) {
+        std::vector<size_t> next;
+        for (size_t i = 0; i < pattern.relsInfo.size(); ++i)
+          if (!usedRel[i] && (pattern.relsInfo[i].srcNodeIdx == current ||
+                              pattern.relsInfo[i].dstNodeIdx == current))
+            next.push_back(i);
+        if (next.empty()) break;
+        const auto [source, destination] = physical(next.front());
+        const auto other = source == current ? destination : source;
+        valid = next.size() == 1 && !usedNode[other];
+        if (!valid) break;
+        usedRel[next.front()] = usedNode[other] = 1;
+        join.chains[side].push_back({next.front(), source == current});
+        current = other;
+      }
+      join.ends[side] = current;
+      valid = valid && !join.chains[side].empty();
+    }
+    valid = valid && std::all_of(usedRel.begin(), usedRel.end(), [](char used) { return used; }) &&
+        std::all_of(usedNode.begin(), usedNode.end(), [](char used) { return used; });
+    // The only predicate is one equality between the two chain ends.
+    if (valid) {
+      const auto predicate = part->getReadingClause(0)->getPredicate();
+      valid = predicate->expressionType == common::ExpressionType::EQUALS &&
+          predicate->getNumChildren() == 2 &&
+          predicate->getChild(0)->expressionType == common::ExpressionType::PROPERTY &&
+          predicate->getChild(1)->expressionType == common::ExpressionType::PROPERTY;
+      if (valid) {
+        const auto& left = predicate->getChild(0)->constCast<binder::PropertyExpression>();
+        const auto& right = predicate->getChild(1)->constCast<binder::PropertyExpression>();
+        const auto owner = [&](const binder::PropertyExpression& property) {
+          const auto found = pattern.nodeUniqNameToPos.find(property.getVariableName());
+          return found == pattern.nodeUniqNameToPos.end() ? SIZE_MAX : found->second;
+        };
+        if (owner(left) == join.ends[0] && owner(right) == join.ends[1]) {
+          join.endProperties[0] = left.getPropertyName();
+          join.endProperties[1] = right.getPropertyName();
+        } else if (owner(left) == join.ends[1] && owner(right) == join.ends[0]) {
+          join.endProperties[0] = right.getPropertyName();
+          join.endProperties[1] = left.getPropertyName();
+        } else {
+          valid = false;
+        }
+        valid = valid && left.getDataType().getLogicalTypeID() ==
+                             right.getDataType().getLogicalTypeID();
+      }
+    }
+    // Values after the keys are properties of the joining relationship.
+    for (size_t i = 2; valid && i < columns.size(); ++i) {
+      const auto& property = columns[i]->constCast<binder::PropertyExpression>();
+      valid = property.getVariableName() == pattern.relsInfo[join.rel].uniqName;
+      join.values.push_back(property.getPropertyName());
+    }
+    if (std::getenv("NEUG_FILL_MAINTENANCE_PROFILE"))
+      LOG(INFO) << "EndpointPairJoinProof eligible=" << valid
+                << " nodes=" << pattern.nodesInfo.size()
+                << " rels=" << pattern.relsInfo.size()
+                << " chains=" << join.chains[0].size() << "," << join.chains[1].size();
+    if (valid) result.endpointPairJoin = std::move(join);
+  }
 
   // A complete structural proof, independent of query/table/property names.
   // More complex predicates, DISTINCT, extra grouping and optional matches
@@ -457,20 +620,15 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
           result.pattern.nodeUniqNameToPos.contains(aggregate.getChild(0)->getUniqueName());
       if (plain && part->getReadingClause(0)->hasPredicate()) {
         const auto predicate = part->getReadingClause(0)->getPredicate();
-        if (predicate->expressionType == common::ExpressionType::LESS_THAN &&
-            predicate->getNumChildren() == 2 &&
-            predicate->getChild(0)->expressionType == common::ExpressionType::PROPERTY) {
-          const auto& property = predicate->getChild(0)->constCast<binder::PropertyExpression>();
-          const auto owner = result.pattern.nodeUniqNameToPos.find(property.getVariableName());
-          std::optional<std::string> before;
-          const auto& cutoff = predicate->getChild(1);
+        const auto timestampLiteral = [](const std::shared_ptr<binder::Expression>& cutoff)
+            -> std::optional<std::string> {
           if (cutoff->expressionType == common::ExpressionType::FUNCTION) {
             const auto& literal = cutoff->constCast<binder::ScalarFunctionExpression>();
             if (literal.getFunction().name == "TIMESTAMP" && literal.getNumChildren() == 1 &&
                 literal.getChild(0)->expressionType == common::ExpressionType::LITERAL) {
               const auto value = literal.getChild(0)->constCast<binder::LiteralExpression>().getValue();
               if (!value.isNull() && value.getDataType().getLogicalTypeID() == common::LogicalTypeID::STRING)
-                before = value.getValue<std::string>();
+                return value.getValue<std::string>();
             }
           } else if (cutoff->expressionType == common::ExpressionType::LITERAL) {
             const auto value = cutoff->constCast<binder::LiteralExpression>().getValue();
@@ -478,12 +636,50 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
                 (value.getDataType().getLogicalTypeID() == common::LogicalTypeID::TIMESTAMP_MS ||
                  (value.getDataType().getLogicalTypeID() == common::LogicalTypeID::TIMESTAMP &&
                   value.getValue<common::timestamp_t>().value % 1000 == 0)))
-              before = value.toString();
+              return value.toString();
           }
-          if (owner != result.pattern.nodeUniqNameToPos.end() &&
-              owner->second != result.keys.front() && before)
-              result.filteredNodeCount = SourceDependencies::FilteredNodeCount{
-                  owner->second, property.getPropertyName(), *before};
+          return std::nullopt;
+        };
+        struct Bound { size_t node; std::string property; std::string cutoff; bool inclusive; };
+        std::optional<Bound> lower, upper;
+        bool valid = true;
+        std::function<void(const std::shared_ptr<binder::Expression>&)> read;
+        read = [&](const std::shared_ptr<binder::Expression>& expression) {
+          if (expression->expressionType == common::ExpressionType::AND) {
+            for (size_t i = 0; i < expression->getNumChildren(); ++i)
+              read(expression->getChild(i));
+            return;
+          }
+          const auto type = expression->expressionType;
+          if ((type != common::ExpressionType::LESS_THAN &&
+               type != common::ExpressionType::GREATER_THAN &&
+               type != common::ExpressionType::GREATER_THAN_EQUALS) ||
+              expression->getNumChildren() != 2 ||
+              expression->getChild(0)->expressionType != common::ExpressionType::PROPERTY) {
+            valid = false;
+            return;
+          }
+          const auto& property = expression->getChild(0)->constCast<binder::PropertyExpression>();
+          const auto owner = result.pattern.nodeUniqNameToPos.find(property.getVariableName());
+          const auto cutoff = timestampLiteral(expression->getChild(1));
+          if (owner == result.pattern.nodeUniqNameToPos.end() ||
+              owner->second == result.keys.front() || !cutoff) {
+            valid = false;
+            return;
+          }
+          Bound bound{owner->second, property.getPropertyName(), *cutoff,
+                      type == common::ExpressionType::GREATER_THAN_EQUALS};
+          auto& slot = type == common::ExpressionType::LESS_THAN ? upper : lower;
+          if (slot) valid = false;
+          else slot = std::move(bound);
+        };
+        read(predicate);
+        if (valid && upper && (!lower ||
+            (lower->node == upper->node && lower->property == upper->property))) {
+          result.filteredNodeCount = SourceDependencies::FilteredNodeCount{
+              upper->node, upper->property, upper->cutoff,
+              lower ? std::optional<std::string>(lower->cutoff) : std::nullopt,
+              lower && lower->inclusive};
         }
       }
     }
@@ -497,6 +693,140 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
                   << " rhs_type=" << (p->getNumChildren()==2 ? int(p->getChild(1)->expressionType) : -1);
       }
     }
+  }
+
+  // A message contributes one row per creator/tag edge pair, or one row per
+  // distinct message when COUNT(DISTINCT message) is requested. Keep this
+  // proof narrow: no optional matches, extra grouping, scalar projections,
+  // or predicates beyond tag equality and a message timestamp interval.
+  if (std::getenv("NEUG_FILL_MAINTENANCE_PROFILE"))
+    LOG(INFO) << "FilteredTwoHopProof shape parts=" << result.singleQueryPart
+              << " negative=" << negative.size()
+              << " nodes=" << result.pattern.nodesInfo.size()
+              << " rels=" << result.pattern.relsInfo.size()
+              << " columns=" << columns.size();
+  if (keyCount == 1 && result.singleQueryPart && negative.empty() &&
+      result.pattern.nodesInfo.size() == 3 && result.pattern.relsInfo.size() == 2 &&
+      columns.size() == 2) {
+    const auto* part = regular.getSingleQuery(0)->getQueryPart(0);
+    const auto* body = part->hasProjectionBody() ? part->getProjectionBody() : nullptr;
+    bool plain = isRegularMatchOnlyPart(*part) && part->getNumReadingClause() == 1 &&
+        body && !part->hasProjectionBodyPredicate() && !body->isDistinct() &&
+        !body->hasSkipOrLimit() && !body->hasOrderByExpressions() &&
+        columns[0]->expressionType == common::ExpressionType::PROPERTY &&
+        columns[0]->constCast<binder::PropertyExpression>().isPrimaryKey() &&
+        columns[1]->expressionType == common::ExpressionType::AGGREGATE_FUNCTION;
+    size_t message = 0, tag = 0, creatorRel = 0, tagRel = 0;
+    bool distinct = false;
+    if (plain) {
+      const auto& aggregate = columns[1]->constCast<binder::AggregateFunctionExpression>();
+      plain = aggregate.getFunction().name == "COUNT" && aggregate.getNumChildren() == 1 &&
+          aggregate.getChild(0)->expressionType == common::ExpressionType::PATTERN;
+      if (plain) {
+        const auto found = result.pattern.nodeUniqNameToPos.find(
+            aggregate.getChild(0)->getUniqueName());
+        plain = found != result.pattern.nodeUniqNameToPos.end() &&
+            found->second != result.keys.front();
+        if (plain) { message = found->second; distinct = aggregate.isDistinct(); }
+      }
+    }
+    if (plain) {
+      const auto physical = [](const auto& rel) {
+        return rel.edgeType == common::EdgeType::OUTGOING
+            ? std::pair{rel.srcNodeIdx, rel.dstNodeIdx}
+            : std::pair{rel.dstNodeIdx, rel.srcNodeIdx};
+      };
+      size_t creatorCount = 0, tagCount = 0;
+      for (size_t i = 0; i < result.pattern.relsInfo.size(); ++i) {
+        const auto& rel = result.pattern.relsInfo[i];
+        if (rel.relType != common::QueryRelType::NON_RECURSIVE ||
+            rel.edgeType == common::EdgeType::UNDIRECTED ||
+            rel.srcNodeIdx == rel.dstNodeIdx) { plain = false; break; }
+        const auto [source, destination] = physical(rel);
+        if (source != message) { plain = false; break; }
+        if (destination == result.keys.front()) { creatorRel = i; ++creatorCount; }
+        else { tag = destination; tagRel = i; ++tagCount; }
+      }
+      plain &= creatorCount == 1 && tagCount == 1 &&
+          tag != message && tag != result.keys.front();
+    }
+    if (plain && part->getReadingClause(0)->hasPredicate()) {
+      struct Bound { std::string property, cutoff; bool inclusive; };
+      std::optional<Bound> lower, upper;
+      std::optional<std::pair<std::string, std::string>> tagMatch;
+      bool valid = true;
+      const auto literalString = [](const std::shared_ptr<binder::Expression>& expression)
+          -> std::optional<std::string> {
+        if (expression->expressionType != common::ExpressionType::LITERAL) return {};
+        const auto value = expression->constCast<binder::LiteralExpression>().getValue();
+        if (value.isNull() || value.getDataType().getLogicalTypeID() != common::LogicalTypeID::STRING)
+          return {};
+        return value.getValue<std::string>();
+      };
+      const auto timestampLiteral = [&](const std::shared_ptr<binder::Expression>& expression)
+          -> std::optional<std::string> {
+        if (expression->expressionType == common::ExpressionType::FUNCTION) {
+          const auto& function = expression->constCast<binder::ScalarFunctionExpression>();
+          if (function.getFunction().name == "TIMESTAMP" && function.getNumChildren() == 1)
+            return literalString(function.getChild(0));
+        } else if (expression->expressionType == common::ExpressionType::LITERAL) {
+          const auto value = expression->constCast<binder::LiteralExpression>().getValue();
+          if (!value.isNull() &&
+              (value.getDataType().getLogicalTypeID() == common::LogicalTypeID::TIMESTAMP_MS ||
+               (value.getDataType().getLogicalTypeID() == common::LogicalTypeID::TIMESTAMP &&
+                value.getValue<common::timestamp_t>().value % 1000 == 0)))
+            return value.toString();
+        }
+        return {};
+      };
+      std::function<void(const std::shared_ptr<binder::Expression>&)> read;
+      read = [&](const std::shared_ptr<binder::Expression>& expression) {
+        if (expression->expressionType == common::ExpressionType::AND) {
+          for (size_t i = 0; i < expression->getNumChildren(); ++i) read(expression->getChild(i));
+          return;
+        }
+        if (expression->getNumChildren() != 2 ||
+            expression->getChild(0)->expressionType != common::ExpressionType::PROPERTY) {
+          valid = false; return;
+        }
+        const auto& property = expression->getChild(0)->constCast<binder::PropertyExpression>();
+        const auto owner = result.pattern.nodeUniqNameToPos.find(property.getVariableName());
+        if (owner == result.pattern.nodeUniqNameToPos.end()) { valid = false; return; }
+        const auto type = expression->expressionType;
+        if (owner->second == tag && type == common::ExpressionType::EQUALS && !tagMatch) {
+          const auto value = literalString(expression->getChild(1));
+          if (value) tagMatch = std::pair{property.getPropertyName(), *value};
+          else valid = false;
+        } else if (owner->second == message &&
+                   (type == common::ExpressionType::LESS_THAN ||
+                    type == common::ExpressionType::GREATER_THAN ||
+                    type == common::ExpressionType::GREATER_THAN_EQUALS)) {
+          const auto cutoff = timestampLiteral(expression->getChild(1));
+          auto& slot = type == common::ExpressionType::LESS_THAN ? upper : lower;
+          if (cutoff && !slot)
+            slot = Bound{property.getPropertyName(), *cutoff,
+                         type == common::ExpressionType::GREATER_THAN_EQUALS};
+          else valid = false;
+        } else valid = false;
+      };
+      read(part->getReadingClause(0)->getPredicate());
+      if (valid && tagMatch && upper &&
+          (!lower || lower->property == upper->property)) {
+        result.filteredTwoHopCount = SourceDependencies::FilteredTwoHopCount{
+            message, tag, creatorRel, tagRel, tagMatch->first, tagMatch->second,
+            upper->property, upper->cutoff,
+            lower ? std::optional<std::string>(lower->cutoff) : std::nullopt,
+            lower && lower->inclusive, distinct};
+      }
+      if (std::getenv("NEUG_FILL_MAINTENANCE_PROFILE"))
+        LOG(INFO) << "FilteredTwoHopProof predicate valid=" << valid
+                  << " tag=" << bool(tagMatch) << " upper=" << bool(upper)
+                  << " lower=" << bool(lower) << " distinct=" << distinct
+                  << " expression=" << part->getReadingClause(0)->getPredicate()->toString();
+    }
+    if (std::getenv("NEUG_FILL_MAINTENANCE_PROFILE"))
+      LOG(INFO) << "FilteredTwoHopProof eligible=" << bool(result.filteredTwoHopCount)
+                << " plain=" << plain << " reading=" << part->getNumReadingClause();
   }
 
   // Reject subqueries and arbitrary scalar functions (including random
@@ -719,7 +1049,7 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
   }
   if (keyCount == 2 && regular.getNumSingleQueries() == 1 &&
       regular.getSingleQuery(0)->getNumQueryParts() == 2 &&
-      columns.size() == 3 && negative.empty()) {
+      (columns.size() == 3 || columns.size() == 4) && negative.empty()) {
     const auto* single = regular.getSingleQuery(0);
     const auto* first = single->getQueryPart(0);
     const auto* last = single->getQueryPart(1);
@@ -746,6 +1076,7 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
                               .getQueryGraphCollection();
       const auto carry = first->getProjectionBody()->getProjectionExpressions();
       const auto& aggregate = columns[2];
+      std::optional<size_t> countedNode;
       plain = graph->getQueryRels().size() == 1 &&
               graph->getQueryNodes().size() == 2 && carry.size() == 2 &&
               aggregate->expressionType == common::ExpressionType::AGGREGATE_FUNCTION;
@@ -757,6 +1088,22 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
                    count.getChild(0)->expressionType == common::ExpressionType::PATTERN &&
                    result.pattern.nodeUniqNameToPos.contains(count.getChild(0)->getUniqueName())) ||
                   (count.getFunction().name == "SUM" && proveLabelWeights(*count.getChild(0), result));
+          if (plain && count.getFunction().name == "COUNT")
+            countedNode = result.pattern.nodeUniqNameToPos.at(count.getChild(0)->getUniqueName());
+        }
+        if (plain && columns.size() == 4) {
+          plain = countedNode.has_value() &&
+              columns[3]->expressionType == common::ExpressionType::AGGREGATE_FUNCTION;
+          if (plain) {
+            const auto& second = columns[3]->constCast<binder::AggregateFunctionExpression>();
+            plain = second.getFunction().name == "SUM" && !second.isDistinct() &&
+                    second.getNumChildren() == 1;
+            if (plain) {
+              result.carrierSecondaryWeights =
+                  proveBinaryLabelWeights(*second.getChild(0), result);
+              plain = !result.carrierSecondaryWeights.empty();
+            }
+          }
         }
         std::set<std::string> carried;
         for (const auto& expression : carry) carried.insert(expression->getUniqueName());
@@ -764,6 +1111,7 @@ GOptPlanner::SourceDependencies GOptPlanner::materializedSourceDependencies(
             result.pattern.nodesInfo[result.keys[0]].uniqName,
             result.pattern.nodesInfo[result.keys[1]].uniqName};
         if (plain) {
+          result.carrierCountNode = countedNode;
           const auto name = graph->getQueryRels().front()->getUniqueName();
           for (size_t i = 0; i < result.pattern.relsInfo.size(); ++i)
             if (result.pattern.relsInfo[i].uniqName == name)

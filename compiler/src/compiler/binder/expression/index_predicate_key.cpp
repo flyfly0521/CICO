@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <limits>
 #include <set>
 #include <string_view>
 #include <vector>
@@ -9,9 +10,11 @@
 #include "neug/compiler/binder/expression/case_expression.h"
 #include "neug/compiler/binder/expression/literal_expression.h"
 #include "neug/compiler/binder/expression/property_expression.h"
+#include "neug/compiler/binder/expression/rel_expression.h"
 #include "neug/compiler/binder/expression/scalar_function_expression.h"
 #include "neug/compiler/common/types/timestamp_t.h"
 #include "neug/compiler/common/serializer/buffered_serializer.h"
+#include "neug/compiler/common/types/timestamp_t.h"
 #include "neug/compiler/common/serializer/serializer.h"
 
 namespace neug::binder {
@@ -98,7 +101,7 @@ std::optional<CanonicalKeyNode> canonicalKeyNode(std::string_view input, size_t 
   if (is(ExpressionType::FUNCTION)) {
     static const std::set<std::string> supported = {
         "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST",
-        "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
+        "LIST_CREATION", "LIST_CONTAINS", "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
     if (fields.size() < 4 || !supported.contains(fields[2])) return std::nullopt;
     childrenBegin = 4;
   } else if (is(ExpressionType::CASE_ELSE)) {
@@ -162,6 +165,43 @@ std::optional<CanonicalKeyNode> canonicalKeyNode(std::string_view input, size_t 
 
 std::optional<std::string> structuralKey(
     const Expression& expression, const IndexPredicateBindings& bindings) {
+  // Timestamp constructor text and an already folded typed value denote the
+  // same window only after the normal timestamp parser produces that value.
+  if (expression.expressionType == ExpressionType::FUNCTION &&
+      expression.getDataType().getLogicalTypeID() == LogicalTypeID::TIMESTAMP &&
+      (expression.getNumChildren() == 1 || expression.getNumChildren() == 2)) {
+    const auto& function = expression.constCast<ScalarFunctionExpression>().getFunction();
+    const auto child = expression.getChild(0);
+    if ((function.name == "TIMESTAMP" || function.name == "CAST") &&
+        child->expressionType == ExpressionType::LITERAL &&
+        child->getDataType().getLogicalTypeID() == LogicalTypeID::STRING) {
+      const auto& literal = child->constCast<LiteralExpression>();
+      if (literal.isNull()) return structuralKey(
+          LiteralExpression(Value::createNullValue(expression.getDataType()), "null-timestamp"), bindings);
+      const auto text = literal.getValue().getValue<std::string>();
+      return structuralKey(LiteralExpression(Value(Timestamp::fromCString(text.data(), text.size())),
+          "timestamp-constant"), bindings);
+    }
+  }
+  // FILL sources may retain a bound CAST while a specialized read has
+  // already folded it. Canonicalize only identity/null casts and exact
+  // INT64 -> INT32 constants, without changing the executed expression.
+  if (expression.expressionType == ExpressionType::FUNCTION &&
+      expression.constCast<ScalarFunctionExpression>().getFunction().name == "CAST" &&
+      (expression.getNumChildren() == 1 || expression.getNumChildren() == 2) &&
+      expression.getChild(0)->expressionType == ExpressionType::LITERAL) {
+    const auto& literal = expression.getChild(0)->constCast<LiteralExpression>();
+    const auto& target = expression.getDataType();
+    if (literal.getDataType() == target) return structuralKey(literal, bindings);
+    if (literal.isNull())
+      return structuralKey(LiteralExpression(Value::createNullValue(target), "null-cast"), bindings);
+    if (literal.getDataType().getLogicalTypeID() == LogicalTypeID::INT64 &&
+        target.getLogicalTypeID() == LogicalTypeID::INT32) {
+      const auto value = literal.getValue().getValue<int64_t>();
+      if (value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max())
+        return structuralKey(LiteralExpression(Value(static_cast<int32_t>(value)), "integer-cast"), bindings);
+    }
+  }
   std::string key;
   appendField(key, std::to_string(static_cast<uint32_t>(expression.expressionType)));
   appendField(key, expression.getDataType().toString());
@@ -230,7 +270,7 @@ std::optional<std::string> structuralKey(
     // verifies that the stored source supports incremental evaluation.
     static const std::set<std::string> supported = {
         "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST",
-        "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
+        "LIST_CREATION", "LIST_CONTAINS", "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
     if (!supported.contains(function.name)) return std::nullopt;
     appendField(key, function.name);
     appendField(key, function.signatureToString());
@@ -252,9 +292,19 @@ std::optional<std::string> structuralKey(
   default:
     return std::nullopt;
   }
+  const bool identityComparison = expression.expressionType == ExpressionType::EQUALS ||
+      expression.expressionType == ExpressionType::NOT_EQUALS;
   std::vector<std::string> children;
-  for (const auto& child : expression.getChildren()) {
+  for (auto child : expression.getChildren()) {
     if (!child) return std::nullopt;
+    // A relation compares by identity. FILL sources can store the explicit
+    // ID comparison even when the Neo4j frontend emits the entity comparison.
+    if (identityComparison && child->expressionType == ExpressionType::PATTERN &&
+        child->getDataType().getLogicalTypeID() == LogicalTypeID::REL) {
+      const auto& relation = child->constCast<RelExpression>();
+      if (!relation.hasPropertyExpression(InternalKeyword::ID)) return std::nullopt;
+      child = relation.getInternalIDProperty();
+    }
     const auto childKey = structuralKey(*child, bindings);
     if (!childKey) return std::nullopt;
     children.push_back(*childKey);

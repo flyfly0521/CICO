@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 #include "neug/compiler/function/scalar_function.h"
 #include "neug/utils/function_type.h"
 

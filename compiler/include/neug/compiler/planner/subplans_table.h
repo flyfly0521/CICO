@@ -10,6 +10,14 @@ namespace planner {
 
 const uint64_t MAX_LEVEL_TO_PLAN_EXACTLY = 7;
 
+// CICO: for query graphs with more nodes than this (CICO_EXACT_PLAN_MAX_NODES,
+// default 8) a subgraph keeps, as in Kuzu, only the cheapest plan per
+// flatness encoding. NeuG keeps every plan of a subgraph (up to 10000), which
+// exhausts memory on large cyclic patterns (Neo4j BI17's first MATCH: 11
+// nodes before and 9 after its ROOT_FORUM rewrite). Smaller graphs keep
+// NeuG's planning unchanged.
+uint64_t exactPlanMaxNodes();
+
 // Different from vanilla dp algorithm where one optimal plan is kept per
 // subgraph, we keep multiple plans each with a different factorization
 // structure. The following example will explain our rationale. Given a triangle
@@ -41,6 +49,7 @@ class SubgraphPlans {
 
  private:
   uint64_t maxCost = UINT64_MAX;
+  bool keepCheapestPerEncoding = false;
   binder::expression_vector nodeIDsToEncode;
   std::vector<std::unique_ptr<LogicalPlan>> plans;
   std::unordered_map<std::bitset<binder::MAX_NUM_QUERY_VARIABLES>,

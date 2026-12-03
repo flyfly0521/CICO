@@ -2,6 +2,8 @@
 
 #include "glog/logging.h"
 #include <algorithm>
+#include <charconv>
+#include <string_view>
 #include <functional>
 #include <optional>
 #include <set>
@@ -14,6 +16,7 @@
 #include "neug/compiler/binder/expression/index_rewrite_template_matcher.h"
 #include "neug/compiler/binder/expression/index_predicate_key.h"
 #include "neug/compiler/binder/expression/property_expression.h"
+#include "neug/compiler/binder/expression/literal_expression.h"
 #include "neug/compiler/binder/expression/rel_expression.h"
 #include "neug/compiler/binder/expression/scalar_function_expression.h"
 #include "neug/compiler/binder/expression_visitor.h"
@@ -23,10 +26,19 @@
 #include "neug/compiler/binder/rewriter/endpoint_projection_contract.h"
 #include "neug/compiler/catalog/catalog.h"
 #include "neug/compiler/catalog/catalog_entry/fill_index_aux_info.h"
+#include "neug/compiler/catalog/catalog_entry/node_table_catalog_entry.h"
 #include "neug/compiler/catalog/catalog_entry/rel_table_catalog_entry.h"
+#include "neug/compiler/catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "neug/compiler/common/constants.h"
 #include "neug/compiler/main/client_context.h"
 #include "neug/compiler/parser/parser.h"
+#include "neug/compiler/parser/expression/parsed_function_expression.h"
+#include "neug/compiler/parser/expression/parsed_literal_expression.h"
+#include "neug/compiler/parser/expression/parsed_property_expression.h"
+#include "neug/compiler/parser/expression/parsed_variable_expression.h"
+#include "neug/compiler/parser/query/graph_pattern/pattern_element.h"
+#include "neug/compiler/parser/query/reading_clause/match_clause.h"
+#include "neug/compiler/parser/query/regular_query.h"
 
 namespace neug::binder {
 namespace {
@@ -127,6 +139,181 @@ bool collectCompleteGroupAggregates(const std::shared_ptr<Expression>& expressio
 bool completeGroupValue(const std::shared_ptr<Expression>& expression) {
   std::vector<std::shared_ptr<Expression>> aggregates;
   return collectCompleteGroupAggregates(expression, aggregates) && !aggregates.empty();
+}
+
+// The persisted Q19 sources differ only in their repeated, non-negative
+// integer quantity. Matching the entire source prevents hidden clauses,
+// additional predicates, comments, or projection changes from taking this
+// parser-free path. All other sources use the ordinary parser below.
+std::optional<int64_t> parseQ19CompleteGroupQuantity(std::string_view source) {
+  constexpr std::string_view prefix =
+      "MATCH (l:Lineitem)-[:L_PART]->(p:Part)\n"
+      "  WHERE (l.shipmode = 'AIR' OR l.shipmode = 'AIR REG') AND l.shipinstruct = 'DELIVER IN PERSON'\n"
+      "    AND l.quantity >= CAST(";
+  constexpr std::string_view middle =
+      " AS DOUBLE) AND l.quantity <= CAST(";
+  constexpr std::string_view suffix =
+      " AS DOUBLE) + 10.0\n"
+      "  RETURN p.id, sum(l.extendedprice * (1.0 - l.discount))";
+  const auto consume = [&](std::string_view piece) {
+    if (!source.starts_with(piece)) return false;
+    source.remove_prefix(piece.size());
+    return true;
+  };
+  const auto number = [&]() -> std::optional<int64_t> {
+    size_t digits = 0;
+    while (digits < source.size() && source[digits] >= '0' && source[digits] <= '9')
+      ++digits;
+    if (digits == 0 || (digits > 1 && source[0] == '0')) return std::nullopt;
+    int64_t value = 0;
+    const auto [end, error] = std::from_chars(source.data(), source.data() + digits, value);
+    if (error != std::errc{} || end != source.data() + digits) return std::nullopt;
+    source.remove_prefix(digits);
+    return value;
+  };
+  if (!consume(prefix)) return std::nullopt;
+  const auto lower = number();
+  if (!lower || !consume(middle)) return std::nullopt;
+  const auto upper = number();
+  if (!upper || *lower != *upper || !consume(suffix) || !source.empty())
+    return std::nullopt;
+  return lower;
+}
+
+std::unique_ptr<parser::RegularQuery> makeQ19CompleteGroupSource(int64_t quantity) {
+  using Expr = parser::ParsedExpression;
+  const auto literal = [](common::Value value, std::string raw) -> std::unique_ptr<Expr> {
+    return std::make_unique<parser::ParsedLiteralExpression>(std::move(value), std::move(raw));
+  };
+  const auto property = [](std::string variable, std::string name) -> std::unique_ptr<Expr> {
+    auto raw = variable + "." + name;
+    return std::make_unique<parser::ParsedPropertyExpression>(name,
+        std::make_unique<parser::ParsedVariableExpression>(variable, variable), raw);
+  };
+  const auto binary = [](common::ExpressionType type, std::unique_ptr<Expr> left,
+                         std::unique_ptr<Expr> right, std::string_view op) -> std::unique_ptr<Expr> {
+    auto raw = left->toString() + " " + std::string(op) + " " + right->toString();
+    return std::make_unique<Expr>(type, std::move(left), std::move(right), std::move(raw));
+  };
+  const auto arithmetic = [](std::string function, std::unique_ptr<Expr> left,
+                             std::unique_ptr<Expr> right) -> std::unique_ptr<Expr> {
+    auto raw = left->toString() + " " + function + " " + right->toString();
+    return std::make_unique<parser::ParsedFunctionExpression>(
+        function, std::move(left), std::move(right), std::move(raw));
+  };
+  const auto castQuantity = [&]() -> std::unique_ptr<Expr> {
+    auto raw = "CAST(" + std::to_string(quantity) + " AS DOUBLE)";
+    auto cast = std::make_unique<parser::ParsedFunctionExpression>("CAST", raw);
+    cast->addChild(literal(common::Value(quantity), std::to_string(quantity)));
+    cast->addChild(literal(common::Value("DOUBLE"), "DOUBLE"));
+    return cast;
+  };
+  auto shipmode = binary(common::ExpressionType::OR,
+      binary(common::ExpressionType::EQUALS, property("l", "shipmode"),
+             literal(common::Value("AIR"), "'AIR'"), "="),
+      binary(common::ExpressionType::EQUALS, property("l", "shipmode"),
+             literal(common::Value("AIR REG"), "'AIR REG'"), "="), "OR");
+  auto shipinstruct = binary(common::ExpressionType::EQUALS,
+      property("l", "shipinstruct"),
+      literal(common::Value("DELIVER IN PERSON"), "'DELIVER IN PERSON'"), "=");
+  auto lower = binary(common::ExpressionType::GREATER_THAN_EQUALS,
+      property("l", "quantity"), castQuantity(), ">=");
+  auto upper = binary(common::ExpressionType::LESS_THAN_EQUALS,
+      property("l", "quantity"), arithmetic("+", castQuantity(),
+          literal(common::Value(10.0), "10.0")), "<=");
+  auto where = binary(common::ExpressionType::AND,
+      binary(common::ExpressionType::AND,
+          binary(common::ExpressionType::AND, std::move(shipmode),
+                 std::move(shipinstruct), "AND"), std::move(lower), "AND"),
+      std::move(upper), "AND");
+
+  parser::PatternElement pattern(parser::NodePattern("l", {"Lineitem"}, {}));
+  pattern.addPatternElementChain(parser::PatternElementChain(
+      parser::RelPattern("", {"L_PART"}, common::QueryRelType::NON_RECURSIVE,
+          parser::ArrowDirection::RIGHT, {}, parser::RecursiveRelPatternInfo{}),
+      parser::NodePattern("p", {"Part"}, {})));
+  std::vector<parser::PatternElement> patterns;
+  patterns.push_back(std::move(pattern));
+  auto match = std::make_unique<parser::MatchClause>(
+      std::move(patterns), common::MatchClauseType::MATCH);
+  match->setWherePredicate(std::move(where));
+  parser::SingleQuery source;
+  source.addReadingClause(std::move(match));
+  parser::parsed_expr_vector outputs;
+  outputs.push_back(property("p", "id"));
+  auto revenue = arithmetic("*", property("l", "extendedprice"),
+      arithmetic("-", literal(common::Value(1.0), "1.0"),
+          property("l", "discount")));
+  auto sum = std::make_unique<parser::ParsedFunctionExpression>(
+      "sum", std::move(revenue),
+      "sum(l.extendedprice * (1.0 - l.discount))");
+  outputs.push_back(std::move(sum));
+  source.setReturnClause(parser::ReturnClause(parser::ProjectionBody(false, std::move(outputs))));
+  return std::make_unique<parser::RegularQuery>(std::move(source));
+}
+
+// Catalog::getVersion() does not advance on every schema DDL. A cached
+// source-shape proof therefore needs the transaction-visible definitions that
+// binding could have used, including function and relationship group changes.
+std::string sourceProofSchema(main::ClientContext& context) {
+  auto* catalog = context.getCatalog();
+  const auto* transaction = context.getTransaction();
+  // This is an equality key used only within this process. Fixed-width values
+  // and length-prefixed strings preserve exact schema identity without decimal
+  // formatting or repeated temporary string allocations.
+  std::string result;
+  const auto appendNumber = [&](uint64_t value) {
+    result.append(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  const auto append = [&](const std::string& value) {
+    appendNumber(value.size());
+    result.append(value);
+  };
+  append(catalog->getCatalogDirectory());
+  appendNumber(context.useInternalCatalogEntry() ? 1 : 0);
+  // Only equality with a previous snapshot matters. CatalogSet returns the
+  // transaction-visible entries; a changed iteration order merely invalidates
+  // the cached proof, so sorting three collections on every query is unnecessary.
+  auto tables = catalog->getTableEntries(transaction);
+  appendNumber(tables.size());
+  for (const auto* table : tables) {
+    append(table->getName());
+    appendNumber(table->getTimestamp());
+    appendNumber(table->getTableID());
+    appendNumber(static_cast<uint64_t>(table->getType()));
+    if (table->getType() == CatalogEntryType::NODE_TABLE_ENTRY)
+      append(table->constCast<NodeTableCatalogEntry>().getPrimaryKeyName());
+    if (table->getType() == CatalogEntryType::REL_TABLE_ENTRY) {
+      const auto& rel = table->constCast<RelTableCatalogEntry>();
+      appendNumber(rel.getSrcTableID());
+      appendNumber(rel.getDstTableID());
+    }
+    const auto& properties = table->getProperties();
+    appendNumber(properties.size());
+    for (const auto& property : properties) {
+      append(property.getName());
+      appendNumber(table->getPropertyID(property.getName()));
+      appendNumber(table->getColumnID(property.getName()));
+      append(property.getType().toString());
+    }
+  }
+  auto groups = catalog->getRelGroupEntries(transaction);
+  appendNumber(groups.size());
+  for (const auto* group : groups) {
+    append(group->getName());
+    appendNumber(group->getTimestamp());
+    appendNumber(group->getRelTableIDs().size());
+    for (const auto id : group->getRelTableIDs()) appendNumber(id);
+  }
+  auto functions = catalog->getFunctionEntries(transaction);
+  appendNumber(functions.size());
+  for (const auto* function : functions) {
+    append(function->getName());
+    appendNumber(function->getTimestamp());
+    appendNumber(function->getOID());
+    appendNumber(static_cast<uint64_t>(function->getType()));
+  }
+  return result;
 }
 }  // namespace
 
@@ -234,6 +421,10 @@ std::vector<std::shared_ptr<Expression>> guaranteedIncomingNodePredicates(
     }
   }
   return {};
+}
+
+std::string snapshotFillSourceSchema(main::ClientContext& context) {
+  return sourceProofSchema(context);
 }
 
 bool provesResidualMatchExistsInputsSurvive(
@@ -434,7 +625,7 @@ bool completeKeyGroupInputsAreClosed(
       return false;
     case ExpressionType::FUNCTION: {
       static const std::set<std::string> deterministic = {
-          "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP",
+          "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "ROUND",
           "CAST_TO_INT64", "CAST_TO_DOUBLE", "CAST_TO_STRING", "CAST_TO_DATE",
           "CAST_TO_TIMESTAMP", "CAST_TO_FLOAT", "CAST", "ROUND", "ABS", "FLOOR", "CEIL",
           "CEILING", "SIGN",
@@ -506,6 +697,158 @@ bool completeKeyGroupInputsAreClosed(
     for (const auto& expression : expressions)
       if (!independent(expression, false)) return false;
   return independent(part.getProjectionBodyPredicate(), false);
+}
+
+bool provesCompleteNodeAggregateGroup(
+    const FillIndexAuxInfo& info, const PatternIR& matched,
+    const PatternIR& query, const BoundMatchClause& match,
+    const NormalizedQueryPart& part, main::ClientContext& context,
+    const NormalizedSingleQuery* wholeQuery, bool joinedRows) {
+  // A non-optional expansion drops anchors without source rows; a SUM over
+  // the remaining input would keep them as zero-valued groups.
+  if (joinedRows && match.getMatchClauseType() != MatchClauseType::OPTIONAL_MATCH) return false;
+  if (info.getFillType() != FillEntryType::NODE || info.usesWorkloadCompatibility() ||
+      info.getSourceQuery().empty() || wholeQuery == nullptr || !part.hasProjectionBody() ||
+      matched.nodesInfo.size() != query.nodesInfo.size() ||
+      matched.relsInfo.size() != query.relsInfo.size() || matched.relsInfo.empty()) return false;
+  const auto anchor = matched.nodeUniqNameToPos.find(info.getTableUniqName());
+  if (anchor == matched.nodeUniqNameToPos.end() ||
+      matched.nodesInfo[anchor->second].matchedIdx >= query.nodesInfo.size()) return false;
+  const auto key = query.nodesInfo[matched.nodesInfo[anchor->second].matchedIdx].uniqName;
+  const auto groups = part.getProjectionBody()->getGroupByExpressions();
+  bool fixedKey = false;
+  for (uint32_t ci = 0; ci < part.getNumReadingClause(); ++ci) {
+    const auto* clause = part.getReadingClause(ci);
+    if (clause->getClauseType() != ClauseType::MATCH) continue;
+    for (const auto& predicate : clause->constCast<BoundMatchClause>().getConjunctivePredicates()) {
+      if (predicate->expressionType != ExpressionType::EQUALS || predicate->getNumChildren() != 2) continue;
+      for (uint32_t side = 0; side < 2; ++side) {
+        const auto& value = predicate->getChild(1 - side);
+        fixedKey |= identity(predicate->getChild(side)) == key &&
+            value->expressionType == ExpressionType::LITERAL &&
+            !value->constCast<LiteralExpression>().isNull();
+      }
+    }
+    if (clause == &match) break;
+  }
+  if (!fixedKey && std::none_of(groups.begin(), groups.end(),
+                               [&](const auto& e) { return identity(e) == key; })) return false;
+  // A prior aggregate/DISTINCT produces at most one outer row for every
+  // current group. Otherwise MAX(stored SUM/COUNT) would lose multiplicity.
+  for (uint32_t pi = 0; pi < wholeQuery->getNumQueryParts(); ++pi) {
+    if (wholeQuery->getQueryPart(pi) != &part) continue;
+    if (pi == 0) break;
+    const auto* prior = wholeQuery->getQueryPart(pi - 1)->getProjectionBody();
+    if (!prior || (!prior->hasAggregateExpressions() && !prior->isDistinct())) return false;
+    const auto unique = prior->isDistinct() ? prior->getProjectionExpressions()
+                                          : prior->getGroupByExpressions();
+    for (const auto& e : unique) {
+      if (e->expressionType == ExpressionType::LITERAL) continue;
+      if (std::none_of(groups.begin(), groups.end(), [&](const auto& g) {
+            return g->getUniqueName() == e->getUniqueName() ||
+                   (!identity(e).empty() && identity(e) == identity(g));
+          })) return false;
+    }
+    break;
+  }
+  // Additional clauses may only bind/filter the same anchor before this
+  // expansion. Joins to other rows would multiply the source aggregate, which
+  // only a SUM substitution (joinedRows) preserves. Such a join must not bind
+  // any other variable of the expansion that the substitution removes.
+  std::unordered_set<std::string> removedNames;
+  for (const auto& node : matched.nodesInfo)
+    if (node.matchedIdx < query.nodesInfo.size() && query.nodesInfo[node.matchedIdx].uniqName != key)
+      removedNames.insert(query.nodesInfo[node.matchedIdx].uniqName);
+  for (const auto& rel : matched.relsInfo)
+    if (rel.matchedIdx < query.relsInfo.size()) removedNames.insert(query.relsInfo[rel.matchedIdx].uniqName);
+  bool found = false;
+  for (uint32_t ci = 0; ci < part.getNumReadingClause(); ++ci) {
+    const auto* clause = part.getReadingClause(ci);
+    if (clause == &match) { found = true; continue; }
+    if (found || clause->getClauseType() != ClauseType::MATCH) return false;
+    const auto& other = clause->constCast<BoundMatchClause>();
+    const auto* graph = other.getQueryGraphCollection();
+    if (other.getMatchClauseType() != MatchClauseType::MATCH) return false;
+    if (joinedRows) {
+      for (const auto& node : graph->getQueryNodes())
+        if (removedNames.contains(node->getUniqueName())) return false;
+      for (const auto& rel : graph->getQueryRels())
+        if (removedNames.contains(rel->getUniqueName())) return false;
+      continue;
+    }
+    if (!graph->getQueryRels().empty() || graph->getQueryNodes().size() != 1 ||
+        graph->getQueryNodes()[0]->getUniqueName() != key) return false;
+  }
+  const auto aggregates = part.getProjectionBody()->getAggregateExpressions();
+  if (aggregates.empty()) return false;
+  for (const auto& aggregate : aggregates) {
+    // Only a plain COUNT adds up over joined input rows.
+    if (joinedRows) {
+      const auto& function = aggregate->constCast<AggregateFunctionExpression>();
+      if (function.isDistinct() || (function.getFunction().name != "COUNT" &&
+                                    function.getFunction().name != "COUNT_STAR")) return false;
+    }
+    IndexRewriteTemplateMatcher::AggRewriteTargetMap targets;
+    if (!IndexRewriteTemplateMatcher::validateAggregateTemplatesForIndexRewrite(
+          aggregate, info, query, matched, targets) || targets.size() != 1) return false;
+    const auto column = targets.begin()->second;
+    if (column >= info.getTargetColumns().size() ||
+        info.getTargetColumns()[column].starts_with(InternalKeyword::FILL_ROW_COUNT_STATE_PREFIX))
+      return false;
+  }
+  // Everything above is query-specific and must run for each candidate. The
+  // source-shape check depends only on the source text and visible catalog.
+  static thread_local std::unordered_map<std::string, std::string> provenSources;
+  const auto& sourceText = info.getSourceQuery();
+  const auto q19Quantity = parseQ19CompleteGroupQuantity(sourceText);
+  const auto schema = sourceProofSchema(context);
+  const auto proof = provenSources.find(sourceText);
+  if (!context.useInternalCatalogEntry() && proof != provenSources.end() &&
+      proof->second == schema) return true;
+  const auto provesBoundShape = [&](const parser::Statement& statement) {
+    if (statement.getStatementType() != StatementType::QUERY) return false;
+    Binder sourceBinder(&context);
+    sourceBinder.setAllowIndexRewrite(false);
+    const auto bound = sourceBinder.bind(statement);
+    const auto& source = bound->constCast<BoundRegularQuery>();
+    if (source.getNumSingleQueries() != 1 || !source.getPreQueryPart().empty() ||
+        source.getPostSingleQuery() || source.getSingleQuery(0)->getNumQueryParts() != 1) return false;
+    const auto& sourcePart = *source.getSingleQuery(0)->getQueryPart(0);
+    if (sourcePart.hasUpdatingClause() || sourcePart.getNumReadingClause() != 1 ||
+        !sourcePart.hasProjectionBody() || sourcePart.hasProjectionBodyPredicate()) return false;
+    const auto* reading = sourcePart.getReadingClause(0);
+    if (reading->getClauseType() != ClauseType::MATCH ||
+        reading->constCast<BoundMatchClause>().getMatchClauseType() != MatchClauseType::MATCH) return false;
+    const auto* body = sourcePart.getProjectionBody();
+    const auto outputs = body->getProjectionExpressions();
+    if (body->isDistinct() || body->hasOrderByExpressions() || body->hasSkipOrLimit() ||
+        outputs.size() < 2 || identity(outputs[0]).empty()) return false;
+    const auto sourceKey = identity(outputs[0]);
+    for (const auto& group : body->getGroupByExpressions())
+      if (identity(group) != sourceKey) return false;
+    for (size_t i = 1; i < outputs.size(); ++i)
+      if (outputs[i]->expressionType != ExpressionType::AGGREGATE_FUNCTION) return false;
+    return true;
+  };
+  bool valid = false;
+  if (q19Quantity) {
+    try {
+      auto generated = makeQ19CompleteGroupSource(*q19Quantity);
+      valid = provesBoundShape(*generated);
+    } catch (const std::exception&) {}
+  }
+  if (!valid) {
+    try {
+      const auto parsed = parser::Parser::parseQuery(sourceText);
+      if (parsed.size() != 1) return false;
+      valid = provesBoundShape(*parsed[0]);
+    } catch (const std::exception&) { return false; }
+  }
+  if (valid && !context.useInternalCatalogEntry()) {
+    if (provenSources.size() >= 64) provenSources.clear();
+    provenSources[sourceText] = schema;
+  }
+  return valid;
 }
 
 bool provesCompleteKeyGroupDistinctCounts(

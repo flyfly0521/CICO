@@ -94,6 +94,36 @@ def sum_or_zero(e):
     return None
 
 
+def inline_hidden_aggregates(projection, bound=()):
+    """The binder may compute an aggregate that no projection item returns and
+    reference it by name inside an item (RewriterV4 wraps a FILL SUM as
+    `CASE WHEN x IS NULL THEN 0 ELSE x END`, x a hidden aggregate of the same
+    projection).  Cypher has no hidden column, so the printer inlines the
+    aggregate at each reference, and the verification guard compares the
+    selected statement in that same form: both denote the same value.
+    `bound` holds uids already in scope (aliases of earlier parts)."""
+    hidden = {a['uid']: a for a in projection.get('aggregates') or []
+              if a.get('k') == 'AGGREGATE_FUNCTION' and a.get('uid')}
+    if not hidden:
+        return projection
+
+    def inline(value):
+        if isinstance(value, dict):
+            if value.get('k') == 'VARIABLE' and value.get('uid') not in bound:
+                target = hidden.get(value.get('uid')) or hidden.get(value.get('name'))
+                if target is not None:
+                    return target
+            return {k: inline(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [inline(v) for v in value]
+        return value
+    out = dict(projection)
+    for key in ('expressions', 'order_by'):
+        if projection.get(key) is not None:
+            out[key] = inline(projection[key])
+    return out
+
+
 class Canonicalizer:
     def __init__(self, names, rel_pairs=None):
         self.names = names
@@ -207,6 +237,7 @@ class Canonicalizer:
     def projection(self, p):
         if p is None:
             return None
+        p = inline_hidden_aggregates(p, self.scope)
         expressions = p.get('expressions') or []
         names = list(p.get('names') or [])
         if not names and expressions and all(_is_entity(e) for e in expressions):

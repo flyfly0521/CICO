@@ -45,6 +45,15 @@ class AggregateFunctionExpression final : public Expression {
   const function::AggregateFunction& getFunction() const { return function; }
   function::FunctionBindData* getBindData() const { return bindData.get(); }
   bool isDistinct() const { return function.isDistinct; }
+  // Verified row-count source for an optional distinct suffix. Consumers must
+  // still prove that its per-anchor witness sets are disjoint at execution.
+  void setDistinctCountSource(std::shared_ptr<Expression> source) {
+    distinctCountSource = std::move(source);
+  }
+  const std::shared_ptr<Expression>& getDistinctCountSource() const {
+    return distinctCountSource;
+  }
+
 
   std::string toStringInternal() const override;
 
@@ -55,6 +64,7 @@ class AggregateFunctionExpression final : public Expression {
  private:
   function::AggregateFunction function;
   std::unique_ptr<function::FunctionBindData> bindData;
+  std::shared_ptr<Expression> distinctCountSource;
 };
 
 }  // namespace binder

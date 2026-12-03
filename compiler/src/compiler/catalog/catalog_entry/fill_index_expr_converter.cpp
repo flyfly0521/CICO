@@ -10,10 +10,10 @@
 #include "neug/compiler/binder/expression/property_expression.h"
 #include "neug/compiler/binder/expression/scalar_function_expression.h"
 #include "neug/compiler/binder/expression/variable_expression.h"
-#include "neug/compiler/common/types/timestamp_t.h"
-#include "neug/compiler/common/types/date_t.h"
 #include "neug/compiler/common/constants.h"
 #include "neug/compiler/common/enums/expression_type.h"
+#include "neug/compiler/common/types/date_t.h"
+#include "neug/compiler/common/types/timestamp_t.h"
 #include "neug/compiler/common/types/types.h"
 #include "neug/generated/proto/plan/expr.pb.h"
 #include "neug/utils/exception/exception.h"
@@ -90,6 +90,8 @@ std::unique_ptr<::common::IrDataType> ConvertLogicalType(
     break;
   }
   case LogicalTypeID::DATE: {
+    // Mirrors GPhysicalTypeConverter: DATE properties and folded DATE
+    // constants use the YYYY-MM-DD temporal date type.
     auto temporalType = std::make_unique<::common::Temporal>();
     auto date = std::make_unique<::common::Temporal_Date>();
     date->set_date_format(
@@ -216,6 +218,16 @@ std::unique_ptr<::common::ExprOpr> MakeConstOp(const common::Value& value) {
           common::Timestamp::toString(value.getValue<common::timestamp_t>()));
       return opr;
     }
+  }
+  // Mirrors GExprConverter::convertLiteral: a folded DATE constant is sent as
+  // a typed to_date operation, never as an untyped string constant.
+  if (!value.isNull() &&
+      value.getDataType().getLogicalTypeID() == LogicalTypeID::DATE) {
+    opr->mutable_to_date()->set_date_str(
+        common::Date::toString(value.getValue<common::date_t>()));
+    opr->set_allocated_node_type(
+        ConvertLogicalType(value.getDataType()).release());
+    return opr;
   }
   opr->set_allocated_const_(ConvertLiteralValue(value).release());
   return opr;
@@ -438,6 +450,11 @@ class FillIndexExprConverter {
         EmitArith(funcName, funcExpr, target);
         break;
       }
+      if (funcName == "CONTAINS" || funcName == "STARTS_WITH" ||
+          funcName == "ENDS_WITH") {
+        EmitRegex(funcName, funcExpr, target);
+        break;
+      }
       if (funcName == "LABEL") {
         // label(n) — bound shape: ScalarFunction("LABEL", [n._ID, label-list]).
         if (children.size() != 2 ||
@@ -602,6 +619,47 @@ class FillIndexExprConverter {
     EmitInto(*expr.getChild(0), target);
     target->add_operators()->CopyFrom(*MakeArithOp(arith, expr.getDataType()));
     EmitInto(*expr.getChild(1), target);
+    target->add_operators()->CopyFrom(
+        *MakeBrace(::common::ExprOpr::Brace::ExprOpr_Brace_RIGHT_BRACE));
+  }
+
+  // CONTAINS / STARTS WITH / ENDS WITH => ( lhs REGEX 'pattern' ), mirroring
+  // GExprConverter::convertRegexFunc and convertRegexValue so that a FILL
+  // predicate and the query predicate it covers evaluate identically. Like
+  // the query path, the right-hand side must be a string literal.
+  void EmitRegex(const std::string& funcName,
+                 const binder::ScalarFunctionExpression& expr,
+                 ::common::Expression* target) {
+    if (expr.getNumChildren() != 2 ||
+        expr.getChild(1)->expressionType != ExpressionType::LITERAL ||
+        expr.getChild(1)->getDataType().getLogicalTypeID() !=
+            LogicalTypeID::STRING) {
+      THROW_BINDER_EXCEPTION(funcName +
+                             " in a FILL expression requires a string literal "
+                             "right-hand side");
+    }
+    const auto& literal =
+        expr.getChild(1)->constCast<binder::LiteralExpression>();
+    if (literal.isNull()) {
+      THROW_BINDER_EXCEPTION(funcName +
+                             " with a NULL pattern is not supported in a FILL "
+                             "expression");
+    }
+    const auto text = literal.getValue().getValue<std::string>();
+    std::string pattern;
+    if (funcName == "STARTS_WITH") {
+      pattern = "^" + text + ".*";
+    } else if (funcName == "ENDS_WITH") {
+      pattern = ".*" + text + "$";
+    } else {
+      pattern = ".*" + text + ".*";
+    }
+    target->add_operators()->CopyFrom(
+        *MakeBrace(::common::ExprOpr::Brace::ExprOpr_Brace_LEFT_BRACE));
+    EmitInto(*expr.getChild(0), target);
+    target->add_operators()->CopyFrom(
+        *MakeLogicalOp(::common::Logical::REGEX, expr.getDataType()));
+    target->add_operators()->CopyFrom(*MakeConstOp(common::Value(pattern)));
     target->add_operators()->CopyFrom(
         *MakeBrace(::common::ExprOpr::Brace::ExprOpr_Brace_RIGHT_BRACE));
   }

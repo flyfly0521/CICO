@@ -678,6 +678,12 @@ class Schema {
                                                    const label_t& dst_label,
                                                    const label_t& label) const;
 
+  // (src, dst, edge, column index) for every live edge triplet exposing the
+  // named property. Equivalent to probing every triplet with exist() and
+  // get_edge_property_names(), but proportional to the number of triplets.
+  std::vector<std::tuple<label_t, label_t, label_t, int32_t>>
+  find_edge_property(const std::string& property_name) const;
+
   bool vertex_has_property(const std::string& label,
                            const std::string& prop) const;
 

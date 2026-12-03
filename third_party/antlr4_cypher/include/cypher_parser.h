@@ -1993,7 +1993,7 @@ public:
     NEUG_RecursiveTypeContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *WSHORTEST();
-    OC_PropertyKeyNameContext *oC_PropertyKeyName();
+    OC_ExpressionContext *oC_Expression();
     antlr4::tree::TerminalNode *ALL();
     std::vector<antlr4::tree::TerminalNode *> SP();
     antlr4::tree::TerminalNode* SP(size_t i);

@@ -121,6 +121,7 @@ class RelExpression final : public NodeOrRelExpression {
     recursiveInfo = std::move(recursiveInfo_);
   }
   const RecursiveInfo* getRecursiveInfo() const { return recursiveInfo.get(); }
+  RecursiveInfo* getRecursiveInfoUnsafe() { return recursiveInfo.get(); }
   std::shared_ptr<Expression> getLengthExpression() const {
     NEUG_ASSERT(recursiveInfo != nullptr);
     return recursiveInfo->bindData->lengthExpr;

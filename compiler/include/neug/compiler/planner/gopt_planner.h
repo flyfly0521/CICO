@@ -70,6 +70,9 @@ class GOptPlanner : public neug::IGraphPlanner {
     // Proven bag-preserving carrier MATCH, transparent WITH, then a plain
     // path COUNT. The runtime additionally checks topology and storage types.
     std::optional<size_t> carrierCountRel;
+    // For a plain COUNT of a mandatory path node, retain the counted node so
+    // equivalent carrier paths can share one maintenance pass.
+    std::optional<size_t> carrierCountNode;
     // Aggregating before the carrier join does not multiply the value by
     // parallel carrier edges. Label-only positive dyadic SUMs use exact
     // integer units and the same path-delta machinery as COUNT.
@@ -80,6 +83,10 @@ class GOptPlanner : public neug::IGraphPlanner {
     };
     std::vector<LabelWeight> carrierWeights;
     double carrierWeightUnit = 1.0;
+    // A second INT64 aggregate over the same mandatory carrier path. The
+    // primary COUNT owns group presence; these exact 0/1 label weights count
+    // a subset of its rows.
+    std::vector<LabelWeight> carrierSecondaryWeights;
     struct RecursiveDistinctCount { size_t node, relationship; uint32_t upper; };
     std::optional<RecursiveDistinctCount> recursiveDistinctCount;
     // Proven single directed hop, COUNT(mandatory endpoint), with one
@@ -88,8 +95,40 @@ class GOptPlanner : public neug::IGraphPlanner {
       size_t node;
       std::string property;
       std::string before;
+      std::optional<std::string> after;
+      bool afterInclusive = false;
     };
     std::optional<FilteredNodeCount> filteredNodeCount;
+    // Proven two directed hops from one message to its creator and tag.
+    // The runtime validates physical labels and property storage before using
+    // this proof to maintain a filtered COUNT by edge deltas.
+    struct FilteredTwoHopCount {
+      size_t messageNode, tagNode, creatorRel, tagRel;
+      std::string tagProperty, tagValue;
+      std::string timestampProperty, before;
+      std::optional<std::string> after;
+      bool afterInclusive = false;
+      bool distinct = false;
+    };
+    std::optional<FilteredTwoHopCount> filteredTwoHopCount;
+    // Exact bag-preserving BI20 carrier query: COUNT of physical STUDYAT
+    // pairs and MIN of their absolute classYear gap for each KNOWS pair.
+    // The runtime still validates physical tables, properties and values.
+    bool studyPairCountMin = false;
+    // A derived REL whose rows are the edges of one directed relationship
+    // between the two keys, filtered by a single equality between the ends of
+    // two directed chains that leave the keys and share no node, and whose
+    // values are properties of that relationship. A change then decides only
+    // the endpoint pairs it reaches. The runtime validates physical tables.
+    struct EndpointPairJoin {
+      struct Hop { size_t rel; bool forward; };  // forward: key side is the source
+      size_t rel = 0;
+      std::vector<Hop> chains[2];
+      size_t ends[2] = {0, 0};
+      std::string endProperties[2];
+      std::vector<std::string> values;
+    };
+    std::optional<EndpointPairJoin> endpointPairJoin;
     std::vector<size_t> keys;
     std::unordered_set<std::string> properties;
   };

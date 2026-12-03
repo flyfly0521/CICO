@@ -762,6 +762,31 @@ std::vector<std::string> Schema::get_edge_property_names(
                                     e_schemas_.at(index)->eprop_soft_deleted);
 }
 
+std::vector<std::tuple<label_t, label_t, label_t, int32_t>>
+Schema::find_edge_property(const std::string& property_name) const {
+  std::vector<std::tuple<label_t, label_t, label_t, int32_t>> result;
+  for (const auto& [index, schema] : e_schemas_) {
+    const auto [src_label, dst_label, edge_label] = parse_edge_label(index);
+    if (!vertex_label_valid(src_label) || !vertex_label_valid(dst_label) ||
+        !edge_triplet_valid(src_label, dst_label, edge_label)) {
+      continue;
+    }
+    const auto& names = schema->property_names;
+    const auto& deleted = schema->eprop_soft_deleted;
+    if (deleted.size() != names.size()) {
+      continue;
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == property_name && !deleted[i]) {
+        result.emplace_back(src_label, dst_label, edge_label,
+                            static_cast<int32_t>(i));
+        break;
+      }
+    }
+  }
+  return result;
+}
+
 EdgeStrategy Schema::get_outgoing_edge_strategy(
     const std::string& src_label, const std::string& dst_label,
     const std::string& label) const {

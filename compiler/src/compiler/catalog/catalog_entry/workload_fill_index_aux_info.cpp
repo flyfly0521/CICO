@@ -3,6 +3,7 @@
 #include "neug/compiler/binder/rewriter/computation_prefix_rewriter.h"
 #include "neug/compiler/binder/rewriter/distinct_fill_shape.h"
 #include "neug/compiler/binder/rewriter/endpoint_projection_contract.h"
+#include "neug/compiler/binder/rewriter/fill_predicate_signature.h"
 #include "neug/compiler/binder/expression/aggregate_function_expression.h"
 #include "neug/compiler/binder/expression/expression.h"
 #include "neug/compiler/binder/expression/index_predicate_key.h"
@@ -2018,8 +2019,7 @@ std::string createWorkloadVaradicRelIndexEntry(
   if (!boundQuerySource.getPreQueryPart().empty() ||
       boundQuerySource.getPostSingleQuery() || matchClause->hasPredicate() ||
       matchClause->hasHint() ||
-      matchClause->getMatchClauseType() != common::MatchClauseType::MATCH ||
-      relRecursiveInfo->relPredicate || relRecursiveInfo->nodePredicate) {
+      matchClause->getMatchClauseType() != common::MatchClauseType::MATCH) {
     THROW_BINDER_EXCEPTION("Recursive FILL shortcut requires an unfiltered mandatory path.");
   }
   for (uint32_t pi = 0; pi < singleQuery->getNumQueryParts(); ++pi) {
@@ -2094,6 +2094,16 @@ std::string createWorkloadVaradicRelIndexEntry(
     upper = relRecursiveInfo->bindData->upperBound;
   }
   aux->setRecursiveRelBounds(lower, upper);
+  if (relRecursiveInfo->relPredicate || relRecursiveInfo->nodePredicate) {
+    const auto signature = binder::fillRecursiveSignature(*rel);
+    if (!signature)
+      THROW_BINDER_EXCEPTION("Recursive FILL predicate cannot be compared structurally.");
+    aux->setPredicateTemplates({*signature});
+    // A filtered closure must re-evaluate the source after updates; the
+    // unfiltered reachability maintainer cannot maintain its predicate domain.
+    aux->setAggregateNumericContract(FillAggregateNumericContract::SOURCE_QUERY_RECOMPUTE);
+  }
+
 
   std::vector<common::property_id_t> propertyIDs;
   auto tableID = tableEntry->getTableID();
@@ -2108,6 +2118,24 @@ std::string createWorkloadVaradicRelIndexEntry(
   auto indexName = makeUniqueExtendedIndexName(catalog, transaction, baseName);
   validateStagedFillDependencies(*aux, tableID, catalog, transaction);
   validateWorkloadFillStateOwnership(*aux, tableID, ctx);
+  // One logical recursive relation can store several typed endpoint pairs.
+  // Register every physical member so the rewrite's coverage proof can verify
+  // the entire union domain, including zero-hop endpoints of different labels.
+  if (groupTarget) {
+    for (auto* child : catalog->getRelTableEntries(transaction)) {
+      if (child->getTableID() == tableID ||
+          child->getLabel(catalog, transaction) != tableName) continue;
+      auto sibling = aux->copy();
+      auto& siblingInfo = sibling->cast<FillIndexAuxInfo>();
+      siblingInfo.setSrcTableId(child->getSrcTableID());
+      siblingInfo.setDstTableId(child->getDstTableID());
+      auto siblingName = makeUniqueExtendedIndexName(catalog, transaction,
+          baseName + "_partition_" + std::to_string(child->getTableID()));
+      auto siblingEntry = std::make_unique<catalog::IndexCatalogEntry>(
+          "FILL", child->getTableID(), siblingName, propertyIDs, std::move(sibling));
+      catalog->createExtendedIndex(transaction, std::move(siblingEntry));
+    }
+  }
   auto indexEntry = std::make_unique<catalog::IndexCatalogEntry>(
       "FILL", tableID, indexName, propertyIDs, std::move(aux));
   indexName = indexEntry->getName();

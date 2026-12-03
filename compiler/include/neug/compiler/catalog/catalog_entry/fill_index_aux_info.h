@@ -90,6 +90,12 @@ struct NEUG_API FillExistsPredicate {
   static FillExistsPredicate deserialize(common::Deserializer& reader);
 };
 
+class TableCatalogEntry;
+class FillIndexAuxInfo;
+// Resolve a logical relationship label to this index's physical endpoint pair.
+NEUG_API TableCatalogEntry* resolveFillTargetTable(
+    const FillIndexAuxInfo& info, main::ClientContext& context);
+
 // Shared by FILL registration and automatic matching. Unsupported graph
 // predicates throw; non-EXISTS scalar terms return nullopt. Node positions
 // refer to the supplied outer pattern, never to printable variable names.

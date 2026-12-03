@@ -967,6 +967,25 @@ static bool isComputedBooleanFillValue(const binder::Expression& expression) {
   }
 }
 
+TableCatalogEntry* resolveFillTargetTable(
+    const FillIndexAuxInfo& info, main::ClientContext& context) {
+  auto* catalog = context.getCatalog();
+  auto* transaction = context.getTransaction();
+  if (info.getFillType() == FillEntryType::NODE) {
+    return catalog->containsTable(transaction, info.getTableName())
+        ? catalog->getTableCatalogEntry(transaction, info.getTableName()) : nullptr;
+  }
+  TableCatalogEntry* result = nullptr;
+  for (auto* table : catalog->getRelTableEntries(transaction)) {
+    if (table->getLabel(catalog, transaction) != info.getTableName() ||
+        table->getSrcTableID() != info.getSrcTableId() ||
+        table->getDstTableID() != info.getDstTableId()) continue;
+    if (result != nullptr) return nullptr;
+    result = table;
+  }
+  return result;
+}
+
 bool requiresSourceRecompute(const binder::BoundBaseScanSource& source,
                              const TableCatalogEntry& target) {
   const auto& query = source.constCast<BoundQueryScanSource>()
@@ -1689,7 +1708,8 @@ bool isFillExpressionNonNull(const binder::Expression& expression) {
   case common::ExpressionType::FUNCTION: {
     const auto& scalar = expression.constCast<binder::ScalarFunctionExpression>();
     const auto& name = scalar.getFunction().name;
-    if (name != "+" && name != "-" && name != "*") {
+    if (name != "+" && name != "-" && name != "*" &&
+        !name.starts_with("CAST")) {
       return false;
     }
     const auto children = expression.getChildren();
@@ -1881,10 +1901,10 @@ static bool nonNullSourceValue(const binder::Expression& expression,
         expression.constCast<binder::ScalarFunctionExpression>()
             .getFunction()
             .name;
-    if (function.starts_with("CAST") && expression.getNumChildren() >= 1 &&
-        expression.getDataType().getLogicalTypeID() == common::LogicalTypeID::DOUBLE)
-      return nonNullSourceValue(*expression.getChild(0), source);
-    if (function != "+" && function != "-" && function != "*")
+    // A CAST of a non-NULL value is non-NULL; the binder inserts one for
+    // mixed-width arithmetic such as DOUBLE * INT64.
+    if (function != "+" && function != "-" && function != "*" &&
+        !function.starts_with("CAST"))
       return false;
     for (const auto& child : expression.getChildren())
       if (!nonNullSourceValue(*child, source))

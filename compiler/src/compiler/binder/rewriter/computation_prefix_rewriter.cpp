@@ -1,3 +1,4 @@
+#include "neug/compiler/binder/rewriter/rewrite_events.h"
 #include "neug/compiler/binder/rewriter/computation_prefix_rewriter.h"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <openssl/sha.h>
+#include <unordered_set>
 
 #include "glog/logging.h"
 #include "neug/compiler/binder/binder.h"
@@ -36,6 +38,7 @@
 #include "neug/compiler/parser/parser.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
+#include "neug/compiler/parser/query/regular_query.h"
 
 namespace neug::binder {
 namespace {
@@ -57,11 +60,47 @@ std::string sha256(const std::string& text) {
 }
 
 std::unique_ptr<BoundRegularQuery> bindSource(const std::string& text,
-                                              main::ClientContext& context) {
+                                              main::ClientContext& context,
+                                              bool requireProjectionOnlyFinalPart = false,
+                                              const NormalizedSingleQuery* target = nullptr) {
+  // Only syntax-level rejection is reusable across compilations. Binding and
+  // every catalog-dependent proof below still run against the current context.
+  static thread_local std::unordered_set<std::string> invalidFinalParts;
+  if (requireProjectionOnlyFinalPart && invalidFinalParts.contains(text))
+    return nullptr;
   const auto parsed = parser::Parser::parseQuery(text);
   if (parsed.size() != 1 ||
       parsed.front()->getStatementType() != StatementType::QUERY)
     return nullptr;
+  if (requireProjectionOnlyFinalPart) {
+    const auto& query = parsed.front()->constCast<parser::RegularQuery>();
+    if (query.getNumSingleQueries() != 1 ||
+        query.getSingleQuery(0)->getNumReadingClauses() != 0 ||
+        query.getSingleQuery(0)->getNumUpdatingClauses() != 0) {
+      if (invalidFinalParts.size() >= 128) invalidFinalParts.clear();
+      invalidFinalParts.insert(text);
+      return nullptr;
+    }
+  }
+  // For every nonfinal prefix stage, the bound proof below requires equal
+  // output widths. A parsed WITH without STAR has the same width after binding;
+  // reject a mismatch before the expensive source binder runs. Sources with
+  // STAR still take the full proof path because binding expands that output.
+  if (target && target->getNumQueryParts() &&
+      target->getQueryPart(0)->hasProjectionBody()) {
+    const auto& source = parsed.front()->constCast<parser::RegularQuery>();
+    if (source.getNumSingleQueries() == 1 &&
+        source.getSingleQuery(0)->getNumQueryParts() > 1) {
+      const auto& outputs = source.getSingleQuery(0)->getQueryPart(0)
+                                ->getWithClause()->getProjectionBody()
+                                ->getProjectionExpressions();
+      if (std::none_of(outputs.begin(), outputs.end(), [](const auto& expression) {
+            return expression->getExpressionType() == ExpressionType::STAR;
+          }) &&
+          outputs.size() != target->getQueryPart(0)->getProjectionBody()
+                                ->getProjectionExpressions().size()) return nullptr;
+    }
+  }
   Binder binder(&context);
   binder.setAllowIndexRewrite(false);
   auto bound = binder.bind(*parsed.front());
@@ -378,6 +417,16 @@ std::string quote(const std::string& text) {
 bool rewriteOne(NormalizedSingleQuery& query, const FillIndexAuxInfo& info,
                 const std::string& indexName, main::ClientContext& context,
                 Binder& binder, size_t branch) {
+  // A computation prefix requires at least two query parts. A source without
+  // WITH cannot have that shape, so avoid parsing and binding it for every
+  // candidate index. A false positive here still takes the full proof path.
+  const auto& sourceText = info.getSourceQuery();
+  static constexpr char withKeyword[] = "WITH";
+  if (std::search(sourceText.begin(), sourceText.end(), withKeyword,
+                  withKeyword + 4, [](char lhs, char rhs) {
+                    return std::toupper(static_cast<unsigned char>(lhs)) == rhs;
+                  }) == sourceText.end())
+    return false;
   // Canonical registration adds maintenance state which is not part of the
   // saved source query's public projection. Never match it by column position.
   std::vector<std::string> valueColumns;
@@ -385,7 +434,10 @@ bool rewriteOne(NormalizedSingleQuery& query, const FillIndexAuxInfo& info,
     if (!column.starts_with(InternalKeyword::FILL_AGGREGATE_STATE_PREFIX) &&
         !column.starts_with(InternalKeyword::FILL_ROW_COUNT_STATE_PREFIX))
       valueColumns.push_back(column);
-  auto bound = bindSource(info.getSourceQuery(), context);
+  // A computation-prefix source must end in a projection-only wrapper.
+  // Inspect the parsed final part before binding the source; a trailing MATCH
+  // cannot satisfy the bound wrapper contract below.
+  auto bound = bindSource(sourceText, context, true, &query);
   if (!bound || bound->getNumSingleQueries() != 1 ||
       !bound->getPreQueryPart().empty() || bound->getPostSingleQuery())
     return false;
@@ -806,7 +858,7 @@ bool rewriteOne(NormalizedSingleQuery& query, const FillIndexAuxInfo& info,
     query.removeQueryPart(0);
   if (rollupRead)
     query.insertQueryPart(0, std::move(*rollupRead));
-  LOG(INFO) << "Successfully applied typed computation prefix index: "
+  ++::neug::binder::committedIndexRewrites, LOG(INFO) << "Successfully applied typed computation prefix index: "
             << indexName;
   return true;
 }

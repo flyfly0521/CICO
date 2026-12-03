@@ -2,7 +2,15 @@
 
 #include <string_view>
 
+namespace neug::catalog { class FillIndexAuxInfo; }
+namespace neug::common { struct PatternIR; }
+namespace neug::main { class ClientContext; }
+
 namespace neug::binder {
+class BoundMatchClause;
+bool provesProjectionRowSource(const catalog::FillIndexAuxInfo&, main::ClientContext&);
+bool projectionRowPredicatesCovered(const catalog::FillIndexAuxInfo&, const common::PatternIR&,
+                                   const common::PatternIR&, const BoundMatchClause&);
 
 // Persisted in FillIndexAuxInfo::predicateTemplates. This is a row-multiplicity
 // contract, not a source predicate: a fixed-hop derived relationship stores

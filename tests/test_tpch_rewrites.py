@@ -91,6 +91,25 @@ RETURN 100.0 * sum(CASE WHEN p.type STARTS WITH 'PROMO' THEN revenue ELSE 0.0 EN
             self.assertTrue(r.rewritten, r.detail)
             self.assertEqual(sorted(r.specialized), ['date', 'dateEnd'])
 
+    def test_neo4j_single_match_conditional_sum_reads_the_fill(self):
+        query = """MATCH (l:Lineitem)-[:L_PART]->(p:Part)
+USING SCAN l:Lineitem
+WHERE l.shipdate >= date($date) AND l.shipdate < date($dateEnd)
+RETURN 100.0 * sum(CASE WHEN p.type STARTS WITH 'PROMO'
+                       THEN l.extendedprice * (1.0 - l.discount) ELSE 0.0 END)
+       / sum(l.extendedprice * (1.0 - l.discount)) AS promo_revenue"""
+        parameters = {'date': '1996-07-01', 'dateEnd': '1996-08-01'}
+        with session('neo4j') as mw:
+            register(mw, MONTH_REV)
+            result = mw.execute(query, parameters=parameters)
+            self.assertTrue(result.rewritten, result.to_dict())
+            self.assertEqual(result.indexes, ['Part(tpchMonthRev)'])
+            self.assertRegex(result.cypher, r'p\.__neug_fill_state_n_rows_\w+ > 0')
+            self.assertNotIn('Lineitem', result.cypher)
+            per_line_condition = query.replace("p.type STARTS WITH 'PROMO'",
+                                               "l.returnflag STARTS WITH 'R'")
+            self.assertFalse(mw.execute(per_line_condition, parameters=parameters).rewritten)
+
     def test_kuzu_regex_parameter_reads_the_neug_contains_fill(self):
         q = """MATCH (c:Customer) OPTIONAL MATCH (c)<-[:O_CUST]-(o:Orders)
 WHERE NOT (o.comment =~ $commentPattern)
@@ -121,8 +140,10 @@ class EmbeddedProcedureQueries(unittest.TestCase):
             register(mw, NATION)
             r = mw.execute(self.PREFIX + call + ' RETURN s.id AS sid, nation, graphName')
             self.assertTrue(r.rewritten, r.detail)
-            # the QueryPart before the GDS call is rewritten as well
-            self.assertTrue(r.cypher.startswith('MATCH (s:Supplier) WITH s, s.tpchNationR AS nation CALL gds.'), r.cypher)
+            # the QueryPart before the GDS call is rewritten as well; the
+            # mandatory S_NATION match keeps only suppliers with a FILL group
+            self.assertRegex(r.cypher, r'^MATCH \(s:Supplier\)( WHERE \(s\.__neug_fill_state_n_rows_\w+ > 0\))? '
+                                       r'WITH s, s\.tpchNationR AS nation CALL gds\.')
             self.assertEqual(r.cypher.count('tpchNationR'), 2 if expect_inner else 1)
 
     def test_outer_part_rewritten_when_the_projection_is_not(self):

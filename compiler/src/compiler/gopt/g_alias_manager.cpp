@@ -26,6 +26,7 @@
 #include "neug/compiler/planner/operator/extend/logical_recursive_extend.h"
 #include "neug/compiler/planner/operator/logical_aggregate.h"
 #include "neug/compiler/planner/operator/logical_get_v.h"
+#include "neug/compiler/planner/operator/logical_filter.h"
 #include "neug/compiler/planner/operator/logical_intersect.h"
 #include "neug/compiler/planner/operator/logical_operator.h"
 #include "neug/compiler/planner/operator/logical_plan.h"
@@ -288,6 +289,12 @@ std::optional<std::string> getUniqueName(const planner::LogicalOperator& op) {
 void GAliasManager::visitOperator(const planner::LogicalOperator& op,
                                   std::unordered_set<std::string>& vTags) {
   collectSchemaPropertyVariableNames(op, vTags, preservePatternAliases_);
+  // A filter can read a vertex property without projecting that property.
+  // Its binding must remain addressable, including reused expression scans.
+  if (op.getOperatorType() == planner::LogicalOperatorType::FILTER) {
+    collectPropertyVariableNames(
+        op.constCast<planner::LogicalFilter>().getPredicate(), vTags);
+  }
   if (op.getOperatorType() == planner::LogicalOperatorType::EXTEND) {
     auto& extendOp = op.constCast<planner::LogicalExtend>();
     auto childNameOpt = getUniqueName(*op.getChild(0));

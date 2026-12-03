@@ -90,11 +90,15 @@ src/compiler/binder/rewriter/bound_rewrite_trace.cpp
 src/compiler/binder/rewriter/complete_key_group_rewriter.cpp
 src/compiler/binder/rewriter/computation_prefix_rewriter.cpp
 src/compiler/binder/rewriter/distinct_count_partition_normalizer.cpp
+src/compiler/binder/rewriter/endpoint_projection_contract.cpp
 src/compiler/binder/rewriter/filtered_count_normalizer.cpp
 src/compiler/binder/rewriter/match_clause_pattern_label_rewriter.cpp
 src/compiler/binder/rewriter/normalized_query_part_match_rewriter.cpp
 src/compiler/binder/rewriter/partial_count_rewriter.cpp
 src/compiler/binder/rewriter/rewriter_v4.cpp
+src/compiler/binder/rewriter/same_attribute_edge_rewriter.cpp
+src/compiler/binder/rewriter/weighted_pattern_index_rewriter.cpp
+src/compiler/binder/rewriter/windowed_pattern_index_rewriter.cpp
 src/compiler/binder/rewriter/with_clause_projection_rewriter.cpp
 src/compiler/binder/visitor/confidential_statement_analyzer.cpp
 src/compiler/binder/visitor/default_type_solver.cpp
@@ -217,6 +221,7 @@ src/compiler/function/path/semantic_function.cpp
 src/compiler/function/pattern/cost_function.cpp
 src/compiler/function/pattern/id_function.cpp
 src/compiler/function/pattern/label_function.cpp
+src/compiler/function/pattern/pattern_agg_function.cpp
 src/compiler/function/pattern/start_end_node_function.cpp
 src/compiler/function/scalar_macro_function.cpp
 src/compiler/function/show_indexes_function.cpp
@@ -399,6 +404,7 @@ src/execution/common/context.cc
 src/execution/common/operators/retrieve/sink.cc
 src/execution/common/types/graph_types.cc
 src/execution/common/types/value.cc
+src/execution/expression/exprs/pattern_agg_expr.cc
 src/storages/csr/generic_view_utils.cc
 src/storages/csr/immutable_csr.cc
 src/storages/csr/mutable_csr.cc

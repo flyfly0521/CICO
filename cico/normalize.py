@@ -371,7 +371,10 @@ def entity_id_comparisons(tokens, multi_pair=frozenset()):
             return False
         before = tokens[k - 1].text if k else ''
         after = tokens[k + 1].text if k + 1 < len(tokens) else ''
-        return before not in ('.', ':', '(', '[') and after not in ('.', '(', ':', '{')
+        # `(a <> b)` as printed: an operand after `(` is not a node pattern
+        # `(a)` when a comparison follows it.
+        opening = ('.', ':', '[') if after in ('=', '<>') else ('.', ':', '(', '[')
+        return before not in opening and after not in ('.', '(', ':', '{')
 
     out, i = [], 0
     while i < len(tokens):
@@ -398,14 +401,23 @@ def normalize_temporal_comparisons(text):
     inverse = {'<': '>', '<=': '>=', '>': '<', '>=': '<='}
     edits = []
     for i, token in enumerate(tokens):
-        if token.upper not in ('TIMESTAMP', 'DATE') or token.kind != 'ident':
+        if token.kind != 'ident' or token.upper not in ('TIMESTAMP', 'DATE', 'CAST'):
             continue
         if i and tokens[i - 1].upper not in ('WHERE', 'AND', 'OR', '(', 'NOT'):
             continue
         j = i + 1
-        if j + 2 >= len(tokens) or tokens[j].text != '(' or tokens[j + 1].kind != 'string' or tokens[j + 2].text != ')':
-            continue
-        j += 3
+        if token.upper == 'CAST':
+            # CAST('<literal>' AS TIMESTAMP|DATE): the same literal, spelled as
+            # the Kuzu baselines do (e.g. TCR11's recursive-edge filter).
+            if not (j + 4 < len(tokens) and tokens[j].text == '(' and tokens[j + 1].kind == 'string'
+                    and tokens[j + 2].upper == 'AS' and tokens[j + 3].upper in ('TIMESTAMP', 'DATE')
+                    and tokens[j + 4].text == ')'):
+                continue
+            j += 5
+        else:
+            if j + 2 >= len(tokens) or tokens[j].text != '(' or tokens[j + 1].kind != 'string' or tokens[j + 2].text != ')':
+                continue
+            j += 3
         if j + 4 < len(tokens) and tokens[j].text == '+' and tokens[j + 1].upper == 'DURATION' and tokens[j + 2].text == '(' and tokens[j + 3].kind == 'string' and tokens[j + 4].text == ')':
             j += 5
         if j + 3 >= len(tokens) or tokens[j].text not in inverse:

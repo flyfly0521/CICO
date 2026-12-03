@@ -186,6 +186,11 @@ std::unique_ptr<::physical::GroupBy_AggFunc> GExprConverter::convertAggFunc(
   }
   // For count(*), we use empty vars to represent '*'
   aggFuncPB->set_aggregate(convertAggregate(expr.getFunction()));
+  if (expr.getDistinctCountSource()) {
+    auto source = convert(*expr.getDistinctCountSource(), std::vector<std::string>{});
+    if (source && source->operators_size() == 1 && source->operators(0).has_var())
+      *aggFuncPB->mutable_distinct_count_source() = source->operators(0).var();
+  }
   return aggFuncPB;
 }
 

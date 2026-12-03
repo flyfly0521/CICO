@@ -26,6 +26,7 @@ class NEUG_API BoundRewriteTrace {
   std::unique_ptr<Impl> impl;
   friend class BoundRewriteTraceQueryScope;
   friend class BoundRewriteTraceStep;
+  friend void recordBoundRewriteOnlineRead(const std::string&);
 };
 
 class NEUG_API BoundRewriteTraceQueryScope {
@@ -63,6 +64,13 @@ class NEUG_API BoundRewriteTraceStep {
   std::string before;
   std::string index;
 };
+
+// CICO: an index read that replaces a WSHORTEST weight (or its recursive
+// predicate) by stored FILL columns of the relaxed edge. Such a weight has no
+// Cypher spelling over the edge's properties; the binder applies it to the
+// statement as written, so the trace records the index as a step of the
+// current root bind (rule "online_weight").
+NEUG_API void recordBoundRewriteOnlineRead(const std::string& indexName);
 
 // Pure snapshot; does not install or redirect the active semantic trace.
 NEUG_API std::string structuredBoundStatementJson(

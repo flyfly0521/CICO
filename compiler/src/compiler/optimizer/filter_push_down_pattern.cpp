@@ -16,6 +16,8 @@
 
 #include "neug/compiler/optimizer/filter_push_down_pattern.h"
 #include "neug/compiler/gopt/g_alias_manager.h"
+#include "neug/compiler/planner/operator/logical_hash_join.h"
+#include <functional>
 
 namespace neug {
 namespace optimizer {
@@ -64,6 +66,111 @@ FilterPushDownPattern::visitFilterReplace(
   auto filter = op->constPtrCast<planner::LogicalFilter>();
   auto predicate = filter->getPredicate();
   auto child = op->getChild(0);
+  // An inner join on the same node identity permits the same constant
+  // property filter on either input. Evaluate the property by identity on the
+  // build side even when it was only projected by the earlier WITH scope.
+  // Both inputs have the same bound identity, so filtering both replaces the
+  // post-join predicate. Do not cross outer joins or row limits.
+  if (child->getOperatorType() == planner::LogicalOperatorType::HASH_JOIN &&
+      common::ExpressionTypeUtil::isComparison(predicate->expressionType) &&
+      predicate->getNumChildren() == 2) {
+    auto property = predicate->getChild(0);
+    auto value = predicate->getChild(1);
+    if (property->expressionType != common::ExpressionType::PROPERTY)
+      std::swap(property, value);
+    auto& join = child->cast<planner::LogicalHashJoin>();
+    if (join.getJoinType() == common::JoinType::INNER &&
+        property->expressionType == common::ExpressionType::PROPERTY &&
+        value->expressionType == common::ExpressionType::LITERAL) {
+      const auto& prop = property->constCast<binder::PropertyExpression>();
+      if (prop.isSingleLabel() && !prop.isInternalID()) {
+        for (const auto& [left, right] : join.getJoinConditions()) {
+          if (left->expressionType != common::ExpressionType::PROPERTY ||
+              right->expressionType != common::ExpressionType::PROPERTY ||
+              left->getUniqueName() != right->getUniqueName())
+            continue;
+          const auto& key = right->constCast<binder::PropertyExpression>();
+          if (!key.isInternalID() ||
+              key.getVariableName() != prop.getVariableName())
+            continue;
+          std::function<std::shared_ptr<planner::LogicalOperator>(
+              std::shared_ptr<planner::LogicalOperator>)>
+              push;
+          push = [&](std::shared_ptr<planner::LogicalOperator> node) {
+            using planner::LogicalOperatorType;
+            const auto type = node->getOperatorType();
+            const bool unary =
+                type == LogicalOperatorType::FILTER ||
+                type == LogicalOperatorType::PROJECTION ||
+                type == LogicalOperatorType::DISTINCT ||
+                (type == LogicalOperatorType::GET_V &&
+                 node->constCast<planner::LogicalGetV>().getNodeID()
+                         ->constCast<binder::PropertyExpression>().getVariableName() !=
+                     key.getVariableName()) ||
+                (type == LogicalOperatorType::EXTEND &&
+                 !node->constCast<planner::LogicalExtend>().isOptional());
+            if ((unary || type == LogicalOperatorType::INTERSECT) &&
+                node->getNumChildren() > 0 &&
+                node->getChild(0)->getSchema()->isExpressionInScope(*right)) {
+              node->setChild(0, push(node->getChild(0)));
+              return node;
+            }
+            auto filtered = std::make_shared<planner::LogicalFilter>(
+                predicate, node, node->getCardinality());
+            filtered->computeFlatSchema();
+            return std::shared_ptr<planner::LogicalOperator>(filtered);
+          };
+          if (child->getChild(0)->getSchema()->isExpressionInScope(*left) &&
+              child->getChild(1)->getSchema()->isExpressionInScope(*right)) {
+            child->setChild(0, push(child->getChild(0)));
+            child->setChild(1, push(child->getChild(1)));
+            return child;
+          }
+        }
+      }
+    }
+  }
+  // Flattening a later MATCH can leave a property filter above identity-only
+  // WITH/DISTINCT operators. A literal comparison commutes with those unary
+  // operators; attach it where the same bound node identity is produced.
+  // Do not cross joins, aggregation, limits, or optional expansion boundaries.
+  if (predicate->getNumChildren() == 2 &&
+      common::ExpressionTypeUtil::isComparison(predicate->expressionType)) {
+    auto property = predicate->getChild(0);
+    auto literal = predicate->getChild(1);
+    if (property->expressionType != common::ExpressionType::PROPERTY)
+      std::swap(property, literal);
+    if (property->expressionType == common::ExpressionType::PROPERTY &&
+        literal->expressionType == common::ExpressionType::LITERAL) {
+      const auto& prop = property->constCast<binder::PropertyExpression>();
+      auto target = child;
+      std::shared_ptr<planner::LogicalOperator> parent;
+      using planner::LogicalOperatorType;
+      while (target->getNumChildren() == 1 &&
+             (target->getOperatorType() == LogicalOperatorType::FILTER ||
+              target->getOperatorType() == LogicalOperatorType::PROJECTION ||
+              target->getOperatorType() == LogicalOperatorType::DISTINCT)) {
+        parent = target;
+        target = target->getChild(0);
+      }
+      std::shared_ptr<binder::Expression> nodeID;
+      if (target->getOperatorType() == LogicalOperatorType::GET_V) {
+        if (target->getNumChildren() == 1 &&
+            target->getChild(0)->getOperatorType() == LogicalOperatorType::EXTEND &&
+            target->getChild(0)->constCast<planner::LogicalExtend>().isOptional())
+          return op;
+        nodeID = target->constCast<planner::LogicalGetV>().getNodeID();
+      } else if (target->getOperatorType() == LogicalOperatorType::SCAN_NODE_TABLE) {
+        nodeID = target->constCast<planner::LogicalScanNodeTable>().getNodeID();
+      }
+      if (parent && nodeID &&
+          nodeID->constCast<binder::PropertyExpression>().getVariableName() ==
+              prop.getVariableName()) {
+        parent->setChild(0, perform(target, predicate));
+        return child;
+      }
+    }
+  }
   if (canPushDown(child, predicate)) {
     return perform(child, predicate);
   }
@@ -78,6 +185,25 @@ std::shared_ptr<binder::Expression> FilterPushDownPattern::andPredicate(
   }
   if (right == nullptr) {
     return left;
+  }
+  // Repeated propagation of the same deterministic property/literal filter
+  // must not turn a typed scan predicate into a chain of redundant ANDs.
+  // Leave volatile functions and other expressions untouched.
+  if (common::ExpressionTypeUtil::isComparison(right->expressionType) &&
+      right->getNumChildren() == 2) {
+    const auto a = right->getChild(0)->expressionType;
+    const auto b = right->getChild(1)->expressionType;
+    if ((a == common::ExpressionType::PROPERTY && b == common::ExpressionType::LITERAL) ||
+        (b == common::ExpressionType::PROPERTY && a == common::ExpressionType::LITERAL)) {
+      std::function<bool(const std::shared_ptr<binder::Expression>&)> contains;
+      contains = [&](const std::shared_ptr<binder::Expression>& term) {
+        if (term->getUniqueName() == right->getUniqueName()) return true;
+        if (term->expressionType != common::ExpressionType::AND) return false;
+        for (const auto& c : term->getChildren()) if (contains(c)) return true;
+        return false;
+      };
+      if (contains(left)) return left;
+    }
   }
   auto children = binder::expression_vector{std::move(left), std::move(right)};
   return bindBooleanExpression(common::ExpressionType::AND, children);

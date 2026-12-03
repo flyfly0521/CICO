@@ -35,6 +35,7 @@
 #include "neug/compiler/common/utils.h"
 #include "neug/compiler/function/cast/functions/cast_from_string_functions.h"
 #include "neug/compiler/function/gds/rec_joins.h"
+#include "neug/compiler/function/pattern/pattern_agg_function.h"
 #include "neug/compiler/function/rewrite_function.h"
 #include "neug/compiler/function/schema/vector_node_rel_functions.h"
 #include "neug/compiler/gopt/g_graph_type.h"
@@ -456,6 +457,58 @@ static void checkWeightedShortestPathSupportedType(const LogicalType& type) {
       type.toString()));
 }
 
+// WSHORTEST accepts either a bare edge property name (historical form) or a
+// self-contained expression. The general form cannot reference query
+// variables: at this point the recursive pattern scope is already restored,
+// and a weight is evaluated against whichever edge Dijkstra is relaxing, not
+// against any binding fixed in the MATCH clause. Endpoints are reached through
+// pattern_agg anchors instead.
+class OnlineEdgeAggregateCollector final : public ExpressionVisitor {
+ public:
+  bool found = false;
+  bool windowed = false;
+ protected:
+  void visitFunctionExpr(std::shared_ptr<Expression> expr) override {
+    found |= expr->constCast<ScalarFunctionExpression>().getFunction().name ==
+             function::PatternAggFunction::name;
+    windowed |= expr->constCast<ScalarFunctionExpression>().getFunction().name ==
+                    function::PatternAggFunction::name && expr->getNumChildren() == 4;
+  }
+};
+
+static std::shared_ptr<Expression> bindWeightedPathExpression(
+    ExpressionBinder& expressionBinder,
+    const parser::RecursiveRelPatternInfo& info, const RelExpression& rel,
+    bool& isGeneralExpression) {
+  isGeneralExpression = info.weightExpression != nullptr;
+  if (!isGeneralExpression) {
+    return expressionBinder.bindNodeOrRelPropertyExpression(
+        rel, info.weightPropertyName);
+  }
+  auto bound = expressionBinder.bindExpression(*info.weightExpression);
+  if (bound == nullptr) {
+    THROW_BINDER_EXCEPTION(
+        "Failed to bind the WSHORTEST weight expression.");
+  }
+  auto collector = DependentVarNameCollector();
+  collector.visit(bound);
+  const auto& dependentVarNames = collector.getVarNames();
+  if (!dependentVarNames.empty()) {
+    std::string dependentVars;
+    for (auto& varName : dependentVarNames) {
+      if (!dependentVars.empty()) {
+        dependentVars += ", ";
+      }
+      dependentVars += varName;
+    }
+    THROW_BINDER_EXCEPTION(stringFormat(
+        "A WSHORTEST weight expression must be self-contained, but it "
+        "depends on: {}.",
+        dependentVars));
+  }
+  return bound;
+}
+
 std::shared_ptr<RelExpression> Binder::createRecursiveQueryRel(
     const parser::RelPattern& relPattern,
     const std::vector<TableCatalogEntry*>& entries,
@@ -518,6 +571,17 @@ std::shared_ptr<RelExpression> Binder::createRecursiveQueryRel(
       auto dependOnNode =
           dependentVariableNames.contains(node->getUniqueName());
       auto dependOnRel = dependentVariableNames.contains(rel->getUniqueName());
+      // pattern_agg has implicit $s/$t edge endpoints even though it has no
+      // ordinary query-variable dependencies. It belongs to the edge filter.
+      if (QueryRelTypeUtils::isWeighted(relPattern.getRelType())) {
+        OnlineEdgeAggregateCollector aggregates;
+        aggregates.visit(predicate);
+        if (aggregates.windowed &&
+            clientContext->getClientConfig()->varLengthMaxDepth != UINT32_MAX) {
+          THROW_BINDER_EXCEPTION("Windowed pattern_agg requires the default variable-length depth setting.");
+        }
+        dependOnRel |= aggregates.found;
+      }
       if (dependOnNode && dependOnRel) {
         THROW_BINDER_EXCEPTION(stringFormat(
             "Cannot evaluate {} because it depends on both {} and {}.",
@@ -587,10 +651,22 @@ std::shared_ptr<RelExpression> Binder::createRecursiveQueryRel(
   }
   // Bind weighted path related expressions.
   if (QueryRelTypeUtils::isWeighted(queryRel->getRelType())) {
-    auto propertyExpr = expressionBinder.bindNodeOrRelPropertyExpression(
-        *rel, recursivePatternInfo->weightPropertyName);
-    checkWeightedShortestPathSupportedType(propertyExpr->getDataType());
-    bindData->weightPropertyExpr = propertyExpr;
+    auto isGeneralWeight = false;
+    auto weightExpr = bindWeightedPathExpression(expressionBinder,
+                                                 *recursivePatternInfo, *rel,
+                                                 isGeneralWeight);
+    OnlineEdgeAggregateCollector aggregates;
+    aggregates.visit(weightExpr);
+    if (aggregates.windowed &&
+        clientContext->getClientConfig()->varLengthMaxDepth != UINT32_MAX) {
+      THROW_BINDER_EXCEPTION("Windowed pattern_agg requires the default variable-length depth setting.");
+    }
+    checkWeightedShortestPathSupportedType(weightExpr->getDataType());
+    if (isGeneralWeight) {
+      weightExpr = expressionBinder.implicitCastIfNecessary(
+          weightExpr, LogicalType::DOUBLE());
+    }
+    bindData->weightPropertyExpr = weightExpr;
     bindData->weightOutputExpr = std::make_shared<binder::PropertyExpression>(
         LogicalType::DOUBLE().copy(), "cost", queryRel->getUniqueName(),
         parsedName);

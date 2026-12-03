@@ -1,5 +1,8 @@
 #include "neug/compiler/planner/subplans_table.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 using namespace neug::binder;
 
 namespace neug {
@@ -13,9 +16,37 @@ SubgraphPlans::SubgraphPlans(const neug::binder::SubqueryGraph& subqueryGraph) {
     }
   }
   maxCost = UINT64_MAX;
+  keepCheapestPerEncoding =
+      subqueryGraph.queryGraph.getNumQueryNodes() > exactPlanMaxNodes();
+}
+
+uint64_t exactPlanMaxNodes() {
+  static const uint64_t value = [] {
+    const auto* env = std::getenv("CICO_EXACT_PLAN_MAX_NODES");
+    return env != nullptr ? std::strtoull(env, nullptr, 10) : 8ull;
+  }();
+  return value;
 }
 
 void SubgraphPlans::addPlan(std::unique_ptr<LogicalPlan> plan) {
+  if (keepCheapestPerEncoding) {
+    // Kuzu's rule (commented out below for NeuG): the cheapest plan per
+    // flatness encoding of the subgraph's nodes.
+    auto planCode = encodePlan(*plan);
+    if (!encodedPlan2PlanIdx.contains(planCode)) {
+      encodedPlan2PlanIdx.insert({planCode, plans.size()});
+      if (maxCost == UINT64_MAX || plan->getCost() > maxCost) maxCost = plan->getCost();
+      plans.push_back(std::move(plan));
+      return;
+    }
+    auto planIdx = encodedPlan2PlanIdx.at(planCode);
+    if (plan->getCost() < plans[planIdx]->getCost()) {
+      plans[planIdx] = std::move(plan);
+      maxCost = 0;
+      for (auto& kept : plans) maxCost = std::max(maxCost, kept->getCost());
+    }
+    return;
+  }
   if (plans.size() > MAX_NUM_PLANS) {
     return;
   }
@@ -49,6 +80,8 @@ std::bitset<MAX_NUM_QUERY_VARIABLES> SubgraphPlans::encodePlan(
   std::bitset<MAX_NUM_QUERY_VARIABLES> result;
   result.reset();
   for (auto i = 0u; i < nodeIDsToEncode.size(); ++i) {
+    // NeuG plans need not keep every node's internal ID in scope.
+    if (!schema->isExpressionInScope(*nodeIDsToEncode[i])) continue;
     result[i] =
         schema->getGroup(schema->getGroupPos(*nodeIDsToEncode[i]))->isFlat();
   }

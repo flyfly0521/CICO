@@ -69,6 +69,10 @@ message GroupBy {
     Aggregate aggregate = 2;
     // The alias for the aggregated value
     google.protobuf.Int32Value alias = 3;
+    // Optional compiler proof: this property counts the exact suffix rows.
+    // It does not change COUNT DISTINCT semantics. A fused executor must
+    // verify disjointness at runtime; ordinary aggregation ignores this hint.
+    common.Variable distinct_count_source = 4;
   }
   message KeyAlias {
     // The key to perform grouping

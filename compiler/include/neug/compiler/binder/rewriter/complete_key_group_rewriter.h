@@ -23,6 +23,9 @@ std::vector<std::shared_ptr<Expression>> guaranteedIncomingNodePredicates(
     const NormalizedSingleQuery* wholeQuery,
     const std::unordered_set<std::string>& retainedNodes);
 
+// Fingerprint transaction-visible schema inputs used when binding a FILL source.
+std::string snapshotFillSourceSchema(main::ClientContext& context);
+
 // Additional correlation proof for the current mandatory MATCH only. This
 // does not enlarge the materialized-key set or restore aggregated identities.
 // A surviving endpoint must be an ordered FILL key or an unmatched node on
@@ -47,6 +50,17 @@ bool completeKeyGroupInputsAreClosed(
     const std::unordered_set<std::string>* retainedRels = nullptr,
     const std::unordered_set<const Expression*>* coveredExpressions = nullptr,
     bool provedSingleStageEndpointSetSource = false);
+
+// A complete, single-anchor aggregate can read its stored value exactly.
+// Input uniqueness and group boundaries are proved independently of matching.
+// With joinedRows, earlier MATCH clauses of the same part may join the anchor
+// to other rows: an OPTIONAL expansion then contributes the stored COUNT once
+// per input row, so the caller must substitute SUM, not MAX, of that value.
+bool provesCompleteNodeAggregateGroup(
+    const catalog::FillIndexAuxInfo& info, const common::PatternIR& matched,
+    const common::PatternIR& query, const BoundMatchClause& match,
+    const NormalizedQueryPart& part, main::ClientContext& context,
+    const NormalizedSingleQuery* wholeQuery, bool joinedRows = false);
 
 // Prove that a derived relation supplies complete DISTINCT counts for a query
 // group retaining both materialized keys, even if outer joins repeat the pair.

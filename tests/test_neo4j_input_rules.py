@@ -41,6 +41,66 @@ class Neo4jInputRules(unittest.TestCase):
         finally:
             mw.frontend.relax = False
 
+    def test_single_match_count_excludes_the_repeated_endpoint(self):
+        query = """MATCH (a:Person)-[:KNOWS]-(b:Person)-[:KNOWS]-(c:Person)
+                    -[:HAS_INTEREST]->(tag:Tag)
+                   WHERE a <> c RETURN count(*) AS n"""
+        with IndexMiddleware(ROOT / 'schemas/lsqb.yaml',
+                             profile=neo4j_profile(ROOT / 'profiles/lsqb-neo4j.yaml')) as mw:
+            mw.execute('ALTER TABLE Person ADD IF NOT EXISTS neighborInterestCount INT64 DEFAULT 0')
+            fill = mw.execute("""FILL Person(neighborInterestCount) FROM (
+                MATCH (b:Person)-[:Person_knows_Person]-(c:Person)
+                                -[:Person_hasInterest_Tag]->(tag:Tag)
+                RETURN b.PersonId, count(tag))""")
+            self.assertTrue(fill.ok, fill.to_dict())
+            result = mw.execute(query)
+            self.assertTrue(result.rewritten, result.to_dict())
+            self.assertEqual(result.indexes, ['Person(neighborInterestCount)'])
+            self.assertIn('selfCount', result.cypher)
+            unrestricted = query.replace('WHERE a <> c ', '')
+            self.assertFalse(mw.execute(unrestricted).rewritten)
+
+    def test_directional_pair_compensates_the_overlapping_relationship(self):
+        query = """MATCH (a:Account)-[incoming:transfer]->(b:Account)
+                                  -[outgoing:transfer]->(c:Account)
+                   WHERE incoming.amount > 2.0 AND outgoing.amount > 0.0 AND c.id > 0
+                   RETURN count(a) AS n, sum(incoming.amount) AS received,
+                          sum(outgoing.amount) AS sent"""
+        with middleware('finbench') as mw:
+            mw.execute('ALTER TABLE Account ADD IF NOT EXISTS inPairCount INT64 DEFAULT 0')
+            mw.execute('ALTER TABLE Account ADD IF NOT EXISTS inPairAmount DOUBLE DEFAULT 0.0')
+            fill = mw.execute("""FILL Account(inPairCount,inPairAmount) FROM (
+                MATCH (:Account)-[incoming:AccountTransferAccount]->(b:Account)
+                WHERE incoming.amount > 2.0
+                RETURN b.id, count(incoming), sum(incoming.amount))""")
+            self.assertTrue(fill.ok, fill.to_dict())
+            result = mw.execute(query)
+            self.assertTrue(result.rewritten, result.to_dict())
+            self.assertEqual(result.indexes, ['Account(inPairCount,inPairAmount)'])
+            self.assertRegex(result.cypher, r'c\.id > 0')
+            self.assertRegex(result.cypher, r'CASE WHEN .*b = c.*outgoing\.amount > 2')
+            cross_edge = query.replace('AND c.id > 0', 'AND incoming.amount <> outgoing.amount')
+            self.assertFalse(mw.execute(cross_edge).rewritten)
+
+    def test_full_walk_fill_requires_relationship_identity_filter(self):
+        query = """MATCH (:Person)-[:KNOWS]-(b:Person)-[:KNOWS]-(:Person)
+                   RETURN count(*) AS n"""
+        source = """MATCH (:Person)-[r:Person_knows_Person]-(b:Person)
+                                 -[s:Person_knows_Person]-(:Person)"""
+        with IndexMiddleware(ROOT / 'schemas/lsqb.yaml',
+                             profile=neo4j_profile(ROOT / 'profiles/lsqb-neo4j.yaml')) as mw:
+            mw.execute('ALTER TABLE Person ADD IF NOT EXISTS walkCount INT64 DEFAULT 0')
+            mw.execute('ALTER TABLE Person ADD IF NOT EXISTS trailCount INT64 DEFAULT 0')
+            walk = mw.execute(f'FILL Person(walkCount) FROM ({source} RETURN b.PersonId, count(*))')
+            self.assertTrue(walk.ok, walk.to_dict())
+            self.assertFalse(mw.execute(query).rewritten)
+            trail = mw.execute(f"""FILL Person(trailCount) FROM (
+                {source} WHERE id(r) <> id(s) RETURN b.PersonId, count(*))""")
+            self.assertTrue(trail.ok, trail.to_dict())
+            result = mw.execute(query)
+            self.assertTrue(result.rewritten, result.to_dict())
+            self.assertEqual(result.indexes, ['Person(trailCount)'])
+
     # ---------------------------------------------- path edge predicates
     TCR11 = '''MATCH path = (source:Person {id: $id})-[:guarantee*1..5]->(person:Person)
         WHERE all(edge IN relationships(path) WHERE $s < edge.timestamp AND edge.timestamp < $e)

@@ -50,6 +50,15 @@ class SubqueryExpression final : public Expression {
     return &queryGraphCollection;
   }
 
+  // Synthetic predicates can carry an explicit outer dependency set. Inner
+  // local bindings must not prevent planning the predicate at its outer scan.
+  void setOuterDependencies(expression_vector expressions) {
+    outerDependencies = std::move(expressions);
+    explicitOuterDependencies = true;
+  }
+  bool hasExplicitOuterDependencies() const { return explicitOuterDependencies; }
+  const expression_vector& getOuterDependencies() const { return outerDependencies; }
+
   void setWhereExpression(std::shared_ptr<Expression> expression) {
     whereExpression = std::move(expression);
   }
@@ -81,6 +90,8 @@ class SubqueryExpression final : public Expression {
   std::string toStringInternal() const override { return rawName; }
 
  private:
+  bool explicitOuterDependencies = false;
+  expression_vector outerDependencies;
   common::SubqueryType subqueryType;
   QueryGraphCollection queryGraphCollection;
   std::shared_ptr<Expression> whereExpression;

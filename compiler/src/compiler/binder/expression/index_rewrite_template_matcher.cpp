@@ -14,6 +14,7 @@
 #include "neug/compiler/binder/expression/scalar_function_expression.h"
 #include "neug/compiler/binder/expression_visitor.h"
 #include "neug/compiler/catalog/catalog_entry/fill_index_aux_info.h"
+#include "neug/compiler/catalog/catalog_entry/fill_index_expr_converter.h"
 #include "neug/compiler/common/constants.h"
 #include "neug/compiler/common/string_utils.h"
 
@@ -133,6 +134,31 @@ static bool matchesRelAggregateTemplate(
     const catalog::RelIndexColnumInfo& info,
     const common::PatternIR& queryIR,
     const common::PatternIR& indexIR) {
+  // Relationship aggregate metadata stores a typed argument AST. Its
+  // variable tags cover both nodes and relationships; legacy node-name lists
+  // cannot represent SUM(edge.property). Compare under the proved mapping.
+  if (info.aggregateArgExpr && agg.getNumChildren() == 1) {
+    auto function = common::StringUtils::getUpper(agg.getFunction().name);
+    auto storedFunction = common::StringUtils::getUpper(info.aggregateFuncName);
+    if (function == "COUNT_STAR") function = "COUNT";
+    if (storedFunction == "COUNT_STAR") storedFunction = "COUNT";
+    const bool storedDistinct = normalizeTemplateForComparison(info.nameTemplate).find("(DISTINCT ") != std::string::npos;
+    if (function == storedFunction && agg.isDistinct() == storedDistinct) {
+      const auto resolve = [&](const std::string& name) -> std::optional<uint32_t> {
+        for (const auto& n : queryIR.nodesInfo)
+          if ((n.uniqName == name || n.varName == name) && n.matchedIdx < indexIR.nodesInfo.size())
+            return static_cast<uint32_t>(n.matchedIdx);
+        for (const auto& r : queryIR.relsInfo)
+          if ((r.uniqName == name || r.varName == name) && r.matchedIdx < indexIR.relsInfo.size())
+            return static_cast<uint32_t>(indexIR.nodesInfo.size() + r.matchedIdx);
+        return std::nullopt;
+      };
+      try {
+        const auto argument = catalog::ConvertFillIndexExprToAst(*agg.getChild(0), resolve);
+        if (argument->SerializeAsString() == info.aggregateArgExpr->SerializeAsString()) return true;
+      } catch (const std::exception&) { /* Unrepresentable arguments decline. */ }
+    }
+  }
   // Template string must match exactly, with COUNT(*) wildcard support.
   const auto queryTemplate = normalizeTemplateForComparison(agg.getParsedName());
   const auto indexTemplate = normalizeTemplateForComparison(info.nameTemplate);
@@ -162,6 +188,14 @@ static bool matchesNodeAggregateTemplate(
     const catalog::NodeAggregationIndexColnumInfo& info,
     const common::PatternIR& queryIR,
     const common::PatternIR& indexIR) {
+  if (info.aggregateArgExpr) {
+    catalog::RelIndexColnumInfo typed;
+    typed.aggregateFuncName = info.aggregateFuncName;
+    typed.nameTemplate = info.nameTemplate;
+    typed.aggregateArgExpr = info.aggregateArgExpr;
+    typed.nodeUniqueNames = info.nodeUniqueNames;
+    if (matchesRelAggregateTemplate(agg, typed, queryIR, indexIR)) return true;
+  }
   auto aggFuncName = common::StringUtils::getUpper(agg.getFunction().name);
   auto indexFuncName = common::StringUtils::getUpper(info.aggregateFuncName);
   // The regular FILL metadata builder canonicalizes COUNT_STAR to COUNT.
@@ -284,7 +318,8 @@ static bool matchesAnyIndexAggregateTemplate(
     // replacement. In particular, a nullable COUNT(expr) must not advertise
     // its hidden row count as a matching COUNT(*) output.
     if (idx >= targets.size() ||
-        targets[idx].starts_with(common::InternalKeyword::FILL_AGGREGATE_STATE_PREFIX)) {
+        (targets[idx].starts_with(common::InternalKeyword::FILL_AGGREGATE_STATE_PREFIX) ||
+         targets[idx].starts_with(common::InternalKeyword::FILL_ROW_COUNT_STATE_PREFIX))) {
       continue;
     }
     const auto& base = infos[idx];

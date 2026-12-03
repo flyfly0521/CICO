@@ -30,6 +30,9 @@ void Planner::appendScanNodeTable(std::shared_ptr<Expression> nodeID,
   scan->setNodeIDScan(nodeIDScan);
   scan->computeFactorizedSchema();
   scan->setCardinality(cardinalityEstimator.estimateScanNode(*scan));
+  // Charge rows visited before appendFilters reduces output cardinality.
+  // Otherwise sparse relationship scans tie regardless of endpoint size.
+  plan.setCost(plan.getCost() + scan->getCardinality());
   plan.setLastOperator(std::move(scan));
 }
 

@@ -1,3 +1,4 @@
+#include "neug/compiler/binder/rewriter/rewrite_events.h"
 #include "neug/compiler/binder/rewriter/partial_count_rewriter.h"
 
 #include <algorithm>
@@ -43,6 +44,7 @@ struct SourceCount {
   bool anchorIsSource;
   table_id_set_t neighborLabels;
   table_id_set_t relationLabels;
+  std::string indexName;
 };
 
 bool allowed(const FillIndexAuxInfo& info, const std::string& column) {
@@ -60,7 +62,7 @@ bool allowed(const FillIndexAuxInfo& info, const std::string& column) {
 }
 
 std::optional<SourceCount> proveSource(const FillIndexAuxInfo& info,
-                                      main::ClientContext& context) {
+                                      main::ClientContext& context, bool allowIdentityCount = false) {
   if (info.getFillType() != FillEntryType::NODE || info.getSourceQuery().empty() ||
       !info.getPresenceColumns().empty() || !info.getPredicateTemplates().empty() ||
       !info.getExistsPredicates().empty()) return std::nullopt;
@@ -85,7 +87,7 @@ std::optional<SourceCount> proveSource(const FillIndexAuxInfo& info,
     std::erase_if(spelling, [](unsigned char c) { return std::isspace(c); });
     std::transform(spelling.begin(), spelling.end(), spelling.begin(),
                    [](unsigned char c) { return std::toupper(c); });
-    if (spelling != "COUNT(*)") return std::nullopt;
+    if (allowIdentityCount ? !spelling.starts_with("COUNT(") : spelling != "COUNT(*)") return std::nullopt;
     countColumn = targets[i];
   }
   if (countColumn.empty() || !allowed(info, countColumn)) return std::nullopt;
@@ -127,9 +129,17 @@ std::optional<SourceCount> proveSource(const FillIndexAuxInfo& info,
   const auto& key = values[0]->constCast<PropertyExpression>();
   if (!key.isPrimaryKey(table->getTableID())) return std::nullopt;
   const auto& aggregate = values[1]->constCast<AggregateFunctionExpression>();
-  if (aggregate.isDistinct() || aggregate.getNumChildren() != 0 ||
+  if (aggregate.isDistinct() || aggregate.getNumChildren() > 1 ||
       (aggregate.getFunction().name != "COUNT_STAR" && aggregate.getFunction().name != "COUNT"))
     return std::nullopt;
+  // Every graph identity in this mandatory one-edge source is non-null.
+  // COUNT(node/edge) and COUNT(*) therefore have identical bag cardinality.
+  if (aggregate.getNumChildren() == 1) {
+    const auto& counted = aggregate.getChild(0);
+    if (counted->expressionType != ExpressionType::PATTERN ||
+        (!graph->containsQueryNode(counted->getUniqueName()) &&
+         !graph->containsQueryRel(counted->getUniqueName()))) return std::nullopt;
+  }
   const auto anchorIsSource = edge->getSrcNode()->getUniqueName() == key.getVariableName();
   const auto anchor = anchorIsSource ? edge->getSrcNode() : edge->getDstNode();
   const auto neighbor = anchorIsSource ? edge->getDstNode() : edge->getSrcNode();
@@ -363,6 +373,103 @@ bool rewriteOne(NormalizedSingleQuery& query, size_t position,
     rewritePart(*query.getQueryPartUnsafe(p), downstream);
   return true;
 }
+// Independent optional leaves contribute max(1, degree(anchor)) rows to
+// COUNT(*). Prove every physical label partition using existing public count
+// columns, retaining the complete mandatory graph and its bag multiplicity.
+bool rewriteOptionalCountProduct(NormalizedSingleQuery& query,
+    const std::vector<SourceCount>& sources, main::ClientContext& context, Binder& binder,
+    std::vector<std::string>& usedIndexes) {
+  if (query.getNumQueryParts() != 1) return false;
+  auto* part = query.getQueryPartUnsafe(0);
+  if (part->hasUpdatingClause() || !part->hasProjectionBody() || part->hasProjectionBodyPredicate()) return false;
+  auto* body = part->getProjectionBodyUnsafe();
+  const auto aggregates = body->getAggregateExpressions();
+  const auto projections = body->getProjectionExpressions();
+  if (body->isDistinct() || body->hasSkipOrLimit() || body->hasOrderByExpressions() ||
+      !body->getGroupByExpressions().empty() || aggregates.size() != 1 || projections.size() != 1 ||
+      projections[0]->getUniqueName() != aggregates[0]->getUniqueName()) return false;
+  const auto& original = aggregates[0]->constCast<AggregateFunctionExpression>();
+  if (original.getFunction().name != "COUNT_STAR" || original.isDistinct()) return false;
+  std::unordered_set<std::string> mandatory, introduced;
+  std::vector<size_t> removed;
+  expression_vector factors;
+  auto* eb = binder.getExpressionBinder();
+  bool optionalSeen = false;
+  for (size_t i = 0; i < part->getNumReadingClause(); ++i) {
+    const auto* c = part->getReadingClause(i);
+    if (c->getClauseType() != ClauseType::MATCH) return false;
+    const auto& m = c->constCast<BoundMatchClause>();
+    const auto* gc = m.getQueryGraphCollection();
+    if (m.getMatchClauseType() == MatchClauseType::MATCH) {
+      if (optionalSeen) return false;
+      for (size_t g = 0; g < gc->getNumQueryGraphs(); ++g)
+        for (const auto& n : gc->getQueryGraph(g)->getQueryNodes()) mandatory.insert(n->getUniqueName());
+      continue;
+    }
+    optionalSeen = true;
+    if (m.getMatchClauseType() != MatchClauseType::OPTIONAL_MATCH || m.hasPredicate() || m.hasHint() || gc->getNumQueryGraphs() != 1) return false;
+    const auto* graph = gc->getQueryGraph(0);
+    if (graph->getNumQueryNodes() != 2 || graph->getNumQueryRels() != 1) return false;
+    const auto edge = graph->getQueryRel(0);
+    if (edge->isRecursive() || edge->getDirectionType() != RelDirectionType::SINGLE) return false;
+    const bool srcBound = mandatory.contains(edge->getSrcNode()->getUniqueName());
+    const bool dstBound = mandatory.contains(edge->getDstNode()->getUniqueName());
+    if (srcBound == dstBound) return false;
+    const auto anchor = srcBound ? edge->getSrcNode() : edge->getDstNode();
+    const auto leaf = srcBound ? edge->getDstNode() : edge->getSrcNode();
+    if (!introduced.insert(leaf->getUniqueName()).second ||
+        !introduced.insert(edge->getUniqueName()).second) return false;
+    std::string column;
+    table_id_set_t covered;
+    table_id_map_t<SingleLabelPropertyInfo> propertyInfo;
+    for (const auto table : anchor->getTableIDsSet()) {
+      table_id_set_t branchEdges;
+      for (const auto* entry : edge->getEntries()) {
+        if (entry->getType() != CatalogEntryType::REL_TABLE_ENTRY) return false;
+        const auto& r = entry->constCast<RelTableCatalogEntry>();
+        if ((srcBound ? r.getSrcTableID() : r.getDstTableID()) == table)
+          branchEdges.insert(r.getTableID());
+      }
+      const auto found = std::find_if(sources.begin(), sources.end(), [&](const auto& source) {
+        return source.table == table && source.anchorIsSource == srcBound &&
+            source.neighborLabels == leaf->getTableIDsSet() && source.relationLabels == branchEdges &&
+            (column.empty() || column == source.column);
+      });
+      if (found == sources.end() || branchEdges.empty()) return false;
+      column = found->column; covered.insert(branchEdges.begin(), branchEdges.end());
+      propertyInfo.emplace(table, SingleLabelPropertyInfo(true, false));
+      usedIndexes.push_back(found->indexName);
+    }
+    if (covered != edge->getTableIDsSet()) return false;
+    auto saved = std::make_shared<PropertyExpression>(LogicalType::INT64(), column,
+        anchor->getUniqueName(), anchor->getVariableName(), std::move(propertyInfo));
+    auto one = eb->createLiteralExpression(Value(int64_t{1}));
+    auto factor = std::make_shared<CaseExpression>(LogicalType::INT64(), saved,
+        "optional_cardinality_" + saved->getUniqueName());
+    factor->addCaseAlternative(eb->bindNullOperatorExpression(ExpressionType::IS_NULL, {saved}), one);
+    factor->addCaseAlternative(eb->bindComparisonExpression(ExpressionType::EQUALS,
+        {saved, eb->createLiteralExpression(Value(int64_t{0}))}), one);
+    factors.push_back(std::move(factor)); removed.push_back(i);
+  }
+  if (removed.empty() || mandatory.empty()) return false;
+  Expr product = factors[0];
+  for (size_t i = 1; i < factors.size(); ++i)
+    product = eb->bindScalarFunctionExpression({product, factors[i]}, "*");
+  auto sum = makeSum(std::move(product), aggregates[0], context);
+  // SUM's empty-input contract is engine-specific; COUNT(*) always returns 0.
+  // Keep a distinct output identity so alias resolution cannot bypass CASE.
+  sum->setAlias("");
+  auto ref = std::make_shared<VariableExpression>(sum->getDataType().copy(), sum->getUniqueName(), sum->getUniqueName());
+  auto output = std::make_shared<CaseExpression>(LogicalType::INT64(), ref,
+      "optional_count_zero_" + sum->getUniqueName());
+  output->addCaseAlternative(eb->bindNullOperatorExpression(ExpressionType::IS_NULL, {ref}),
+      eb->createLiteralExpression(Value(int64_t{0})));
+  output->setParsedName(projections[0]->getParsedName());
+  if (projections[0]->hasAlias()) output->setAlias(projections[0]->getAlias());
+  body->setProjectionExpressions({output}); body->setAggregateExpressions({sum});
+  for (auto i = removed.rbegin(); i != removed.rend(); ++i) part->removeReadingClause(*i);
+  return true;
+}
 }  // namespace
 
 void rewritePartialCounts(BoundStatement& statement,
@@ -371,10 +478,77 @@ void rewritePartialCounts(BoundStatement& statement,
       statement.getStatementType() != StatementType::QUERY) return;
   auto& regular = statement.cast<BoundRegularQuery>();
   if (!regular.getPreQueryPart().empty() || regular.getPostSingleQuery()) return;
+  // Prove FILL sources only when a query part has the shape consumed by one
+  // of the two rules below. Multi-edge OPTIONAL patterns cannot use either.
+  bool hasCandidate = false;
+  for (size_t q = 0; q < regular.getNumSingleQueries() && !hasCandidate; ++q) {
+    const auto* query = regular.getSingleQuery(q);
+    for (size_t p = 0; p < query->getNumQueryParts() && !hasCandidate; ++p) {
+      const auto* part = query->getQueryPart(p);
+      if (part->hasUpdatingClause() || !part->hasProjectionBody()) continue;
+      bool optionalCountProduct = false;
+      if (query->getNumQueryParts() == 1 && !part->hasProjectionBodyPredicate()) {
+        const auto* body = part->getProjectionBody();
+        const auto& aggregates = body->getAggregateExpressions();
+        optionalCountProduct = aggregates.size() == 1 &&
+            aggregates[0]->expressionType == ExpressionType::AGGREGATE_FUNCTION &&
+            aggregates[0]->constCast<AggregateFunctionExpression>().getFunction().name == "COUNT_STAR" &&
+            !aggregates[0]->constCast<AggregateFunctionExpression>().isDistinct();
+      }
+      for (size_t c = 0; c < part->getNumReadingClause(); ++c) {
+        const auto* clause = part->getReadingClause(c);
+        if (clause->getClauseType() == ClauseType::MATCH &&
+            clause->constCast<BoundMatchClause>().getMatchClauseType() ==
+                MatchClauseType::OPTIONAL_MATCH) {
+          if (optionalCountProduct) { hasCandidate = true; break; }
+          if (c + 1 != part->getNumReadingClause() || part->hasProjectionBodyPredicate()) continue;
+          const auto& match = clause->constCast<BoundMatchClause>();
+          if (match.hasPredicate() || match.hasHint()) continue;
+          const auto* graphs = match.getQueryGraphCollection();
+          if (graphs->getNumQueryGraphs() != 1) continue;
+          const auto* graph = graphs->getQueryGraph(0);
+          if (graph->getNumQueryNodes() == 2 && graph->getNumQueryRels() == 1) {
+            hasCandidate = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!hasCandidate) return;
   auto entries = context.getCatalog()->getExtendedIndexEntries(context.getTransaction());
   std::sort(entries.begin(), entries.end(), [](const auto* a, const auto* b) {
     return a->getName() < b->getName();
   });
+  std::vector<SourceCount> sources;
+  for (const auto* entry : entries) {
+    if (!entry->isLoaded() || context.getCatalog()->isExtendedIndexBuilding(entry->getName())) continue;
+    const auto* info = dynamic_cast<const FillIndexAuxInfo*>(&entry->getAuxInfo());
+    if (!info) continue;
+    try {
+      if (auto source = proveSource(*info, context, true)) {
+        source->indexName = entry->getName();
+        sources.push_back(std::move(*source));
+      }
+    }
+    catch (const std::exception&) { /* Unsupported sources cannot prove coverage. */ }
+  }
+  for (size_t q = 0; q < regular.getNumSingleQueries(); ++q) {
+    auto& query = *regular.getSingleQueryUnsafe(q);
+    std::vector<std::string> usedIndexes;
+    if (rewriteOptionalCountProduct(query, sources, context, *binder, usedIndexes)) {
+      std::sort(usedIndexes.begin(), usedIndexes.end());
+      usedIndexes.erase(std::unique(usedIndexes.begin(), usedIndexes.end()), usedIndexes.end());
+      std::ostringstream names;
+      for (size_t i = 0; i < usedIndexes.size(); ++i) {
+        if (i != 0) names << ", ";
+        names << usedIndexes[i];
+      }
+      binder->markIndexRewriteApplied(query);
+      ++::neug::binder::committedIndexRewrites,
+          LOG(INFO) << "Successfully applied independent OPTIONAL count index product: " << names.str();
+    }
+  }
   for (const auto* entry : entries) {
     if (!entry->isLoaded() || context.getCatalog()->isExtendedIndexBuilding(entry->getName())) continue;
     const auto* info = dynamic_cast<const FillIndexAuxInfo*>(&entry->getAuxInfo());
@@ -391,7 +565,7 @@ void rewritePartialCounts(BoundStatement& statement,
         for (size_t p = 0; p < query.getNumQueryParts(); ++p)
           if (rewriteOne(query, p, *source, context, *binder)) {
             binder->markIndexRewriteApplied(query);
-            LOG(INFO) << "Successfully applied partial COUNT index: " << entry->getName();
+            ++::neug::binder::committedIndexRewrites, LOG(INFO) << "Successfully applied partial COUNT index: " << entry->getName();
           }
       }
     } catch (const std::exception& error) {

@@ -19,13 +19,17 @@ FUNCTIONS = {
     'list_has', 'lower', 'negate', 'nodes', 'not_equals', 'properties', 'relationships', 'rels',
     'reverse', 'round', 'sqrt', 'start_node', 'starts_with', 'struct_extract', 'suffix', 'tolower',
     'toupper', 'ucase', 'upper', 'sum', 'avg', 'min', 'max',
+    # Weighted shortest paths: cost(path) and the pattern_agg weight function
+    # (function/pattern/pattern_agg_function.cpp; the binder accepts it only
+    # inside a WSHORTEST weight).
+    'cost', 'pattern_agg',
 }
 # Words that may precede '(' without being a function call.
 KEYWORDS = {
     'MATCH', 'OPTIONAL', 'WHERE', 'AND', 'OR', 'XOR', 'NOT', 'IN', 'RETURN', 'WITH', 'AS', 'IS', 'NULL',
     'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'DISTINCT', 'UNWIND', 'ORDER', 'BY', 'SKIP', 'LIMIT', 'ASC',
     'DESC', 'ASCENDING', 'DESCENDING', 'CONTAINS', 'STARTS', 'ENDS', 'UNION', 'EXISTS', 'COUNT',
-    'SHORTEST', 'TRAIL', 'ACYCLIC', 'WALK',
+    'SHORTEST', 'WSHORTEST', 'TRAIL', 'ACYCLIC', 'WALK',
 }
 SUBQUERY = {'EXISTS', 'COUNT'}
 # Functions outside the catalog that the middleware folds once their operands

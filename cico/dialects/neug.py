@@ -20,6 +20,20 @@ class NeugDialect(Dialect):
 
     temporal_literal = cast_date_literal
 
+    # NeuG binds start_node(r) / end_node(r) to STRUCT_EXTRACT(r, '_SRC' /
+    # '_DST') (function/pattern/start_end_node_function.cpp), while `r._SRC`
+    # is a reserved property: print the extraction as the call that binds to it.
+    ENDPOINT_FUNCTIONS = {'_SRC': 'start_node', '_DST': 'end_node'}
+
+    def function(self, name, args, e=None):
+        if name == 'STRUCT_EXTRACT' and e:
+            children = e.get('children') or []
+            key = children[1] if len(children) == 2 else {}
+            field = (key.get('value') or {}).get('text') if key.get('k') == 'LITERAL' else None
+            if field in self.ENDPOINT_FUNCTIONS and str(children[0].get('type', '')).startswith('REL'):
+                return f'{self.ENDPOINT_FUNCTIONS[field]}({args[0]})'
+        return super().function(name, args, e)
+
 
 class KuzuDialect(Dialect):
     """Kuzu shares NeuG's grammar family (NeuG's compiler derives from Kuzu):

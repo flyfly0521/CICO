@@ -13,6 +13,7 @@
 #include "neug/compiler/binder/expression/parameter_expression.h"
 #include "neug/compiler/binder/expression/property_expression.h"
 #include "neug/compiler/binder/expression/rel_expression.h"
+#include "neug/compiler/function/gds/rec_joins.h"
 #include "neug/compiler/binder/expression/scalar_function_expression.h"
 #include "neug/compiler/binder/expression/subquery_expression.h"
 #include "neug/compiler/binder/query/bound_regular_query.h"
@@ -107,6 +108,13 @@ struct Json {
       put(out, "rel_type", uint64_t(rel->getRelType()));
       put(out, "recursive", rel->isRecursive());
       if (rel->isRecursive()) put(out, "unsupported", true);
+      // A WSHORTEST weight read from stored FILL columns changes only this
+      // expression; without it the rewrite would leave before == after.
+      if (rel->isRecursive() && rel->getRecursiveInfo() && rel->getRecursiveInfo()->bindData &&
+          rel->getRecursiveInfo()->bindData->weightPropertyExpr)
+        put(out, "weight", expr(rel->getRecursiveInfo()->bindData->weightPropertyExpr.get()));
+      if (rel->isRecursive() && rel->getRecursiveInfo() && rel->getRecursiveInfo()->relPredicate)
+        put(out, "recursive_rel_predicate", expr(rel->getRecursiveInfo()->relPredicate.get()));
       put(out, "direction_expression", expr(rel->getDirectionExpr().get()));
     } else put(out, "kind", "NODE");
     return out;
@@ -496,6 +504,17 @@ void BoundRewriteTraceStep::commit() {
   state.json.append(state.json.doc["steps"], std::move(step));
   recorder = nullptr;
 }
+void recordBoundRewriteOnlineRead(const std::string& indexName) {
+  if (!active || active->impl->depth != 1 || !active->impl->statement) return;
+  auto& state = *active->impl;
+  V step(rapidjson::kObjectType);
+  state.json.put(step, "rule", "online_weight");
+  V index(rapidjson::kObjectType);
+  state.json.put(index, "name", indexName);
+  state.json.put(step, "index", std::move(index));
+  state.json.append(state.json.doc["steps"], std::move(step));
+}
+
 std::string structuredBoundStatementJson(const BoundStatement& statement, main::ClientContext& context) {
   Json json; json.context = &context; return Json::dump(json.statement(statement));
 }

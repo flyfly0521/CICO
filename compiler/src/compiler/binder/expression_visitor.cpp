@@ -230,6 +230,10 @@ bool ExpressionVisitor::isRandom(const Expression& expression) {
 void DependentVarNameCollector::visitSubqueryExpr(
     std::shared_ptr<Expression> expr) {
   auto& subqueryExpr = expr->constCast<SubqueryExpression>();
+  if (subqueryExpr.hasExplicitOuterDependencies()) {
+    for (const auto& dependency : subqueryExpr.getOuterDependencies()) visit(dependency);
+    return;
+  }
   for (auto& node : subqueryExpr.getQueryGraphCollection()->getQueryNodes()) {
     varNames.insert(node->getUniqueName());
   }

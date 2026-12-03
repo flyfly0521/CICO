@@ -929,13 +929,18 @@ class IndexMiddleware:
             result.proofs.extend(call_proofs + proofs)
             routes = (['subqueries'] if call_text else []) + (['expressions'] if scalar_text else [])
             result.route = ':'.join(routes + ([result.route] if result.route else []))
-        if not result.rewritten and len(queryparts.split_parts(strip_comments(cypher)) or []) > 1:
+        if len(queryparts.split_parts(strip_comments(cypher)) or []) > 1 and \
+                not (call_text or scalar_text):
             # A staged FILL (WITH DISTINCT ... WITH DISTINCT ... aggregate) is a
-            # prefix of several QueryParts; no single part can match it. When
-            # no part was rewritten, offer RewriterV4 the whole statement (the
-            # same verification guard applies).
+            # prefix of several QueryParts; no single part can match it, and
+            # some proofs span parts (a same-attribute edge subset is proved by
+            # constraints of later parts). Offer RewriterV4 the whole statement
+            # (the same verification guard applies) when no part was rewritten,
+            # or when it reads an index the part-wise result does not: such an
+            # index spans parts (e.g. BI4_MESSAGE_COUNT replaces a cross-part
+            # OPTIONAL MATCH count and with it the ROOT_POST chain inside).
             whole = self._rewrite(cypher, types, inline)
-            if whole.rewritten:
+            if whole.rewritten and (not result.rewritten or set(whole.indexes) - set(result.indexes)):
                 whole.route = ':'.join(filter(None, ['whole_query', whole.route]))
                 return whole
         return result
@@ -1183,6 +1188,22 @@ class IndexMiddleware:
         common = dict(columns=response.get('columns', []))
         if not response.get('read_only'):
             return self._fallback(cypher, 'not_read_only', **common)
+        online = set(response.get('online_entries') or [])
+        if response.get('changed') and online and online == set(response.get('index_entries') or []) \
+                and self.profile.dialect.name == 'neug':
+            # Every index the selected statement reads replaces a WSHORTEST
+            # weight (or recursive predicate) by stored columns of the relaxed
+            # edge. NeuG Cypher can spell such a weight only as pattern_agg,
+            # and NeuG's binder performs exactly this replacement when it binds
+            # the statement below (the trace of that bind is the proof), so
+            # the NeuG output is this text, run against the indexed catalog.
+            names = {e['name']: e['candidate'] for e in self.engine.indexes()['indexes']}
+            used = sorted({names.get(n, n) for n in online})
+            result = Result('query', cypher=internal, original=cypher, rewritten=True, reason='rewritten',
+                            indexes=used, route='neug_online', columns=response.get('columns', []),
+                            detail='NeuG reads the index while binding this text (online WSHORTEST weight)')
+            result.printed_parts = queryparts.split_parts(internal) or [internal]
+            return result
         if response.get('changed'):
             selected = response['ir']
             used = self._carriers_read(selected)
@@ -1274,6 +1295,13 @@ class IndexMiddleware:
             names = selected['single_queries'][0]['parts'][-1]['projection']['names']
             for position, name in printed.restored_names.items():
                 names[position] = name
+        if getattr(printed, 'generated_names', None):
+            # The printer named the items of binder-synthesised WITHs that had
+            # none: the same IR with those names.
+            import copy
+            selected = copy.deepcopy(selected)
+            for (single, part), names in printed.generated_names.items():
+                selected['single_queries'][single]['parts'][part]['projection']['names'] = list(names)
         expected = canonical(selected, printed.entity_names, pairs)
         actual = canonical(rebound['ir'], raw_names(rebound['ir']), pairs)
         difference = first_difference(expected, actual)

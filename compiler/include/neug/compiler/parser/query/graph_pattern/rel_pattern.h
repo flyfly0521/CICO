@@ -35,6 +35,9 @@ struct RecursiveRelPatternInfo {
   std::string lowerBound;
   std::string upperBound;
   std::string weightPropertyName;
+  // WSHORTEST(...) may hold a general expression instead of a bare edge
+  // property name. Exactly one of the two fields is populated.
+  std::unique_ptr<ParsedExpression> weightExpression = nullptr;
   std::string relName;
   std::string nodeName;
   std::unique_ptr<ParsedExpression> whereExpression = nullptr;
