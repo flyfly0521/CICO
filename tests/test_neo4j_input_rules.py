@@ -101,6 +101,36 @@ class Neo4jInputRules(unittest.TestCase):
             self.assertTrue(result.rewritten, result.to_dict())
             self.assertEqual(result.indexes, ['Person(trailCount)'])
 
+    COLLECTION_COUNTS = """
+        MATCH (a:Person {id: $id1}), (b:Person {id: $id2})
+        CALL (a) {
+          OPTIONAL MATCH (a)-[x:invest]->(c:Company) WHERE x.timestamp > $from
+          RETURN collect(DISTINCT c.id) AS xs
+        }
+        CALL (b) {
+          OPTIONAL MATCH (b)-[y:invest]->(d:Company) WHERE y.timestamp > $from
+          RETURN collect(DISTINCT d.id) AS ys
+        }
+        WITH xs, ys, [e IN xs WHERE e IN ys] AS shared
+        WITH size(shared) AS n, size(xs) + size(ys) - size(shared) AS total
+        RETURN round(1000.0 * n / total) / 1000 AS ratio
+    """
+
+    def test_scoped_collection_counts_allow_empty_arms_and_edge_reuse(self):
+        translated = self.internal(self.fin, self.COLLECTION_COUNTS)
+        self.assertEqual(translated.count('OPTIONAL MATCH'), 3)
+        self.assertIn('WITH a, b, xs, count(DISTINCT d) AS ys', translated)
+        self.assertIn('(b)-[y:PersonInvestCompany]->(c)', translated)
+        self.assertNotIn('x <> y', translated)
+        self.assertNotIn('collect(', translated)
+
+    def test_scoped_collection_counts_require_unique_rows_and_non_null_keys(self):
+        for query in ('UNWIND [1, 1] AS repeat ' + self.COLLECTION_COUNTS,
+                      self.COLLECTION_COUNTS.replace('c.id', 'c.name').replace('d.id', 'd.name'),
+                      self.COLLECTION_COUNTS.replace('size(xs)', 'head(xs)')):
+            with self.subTest(query=query), self.assertRaises(Unsupported):
+                self.internal(self.fin, query)
+
     # ---------------------------------------------- path edge predicates
     TCR11 = '''MATCH path = (source:Person {id: $id})-[:guarantee*1..5]->(person:Person)
         WHERE all(edge IN relationships(path) WHERE $s < edge.timestamp AND edge.timestamp < $e)

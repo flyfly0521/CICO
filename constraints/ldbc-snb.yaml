@@ -40,5 +40,8 @@ constraints:
   - {kind: unique_property, label: Country, property: name}
   - {kind: required_property, label: Tag, property: name}
   - {kind: required_property, label: Country, property: name}
+  - {kind: endpoint_labels, rel: STUDYAT, from: Person, to: University}
+  - {kind: no_self_loop, rel: KNOWS}
+  - {kind: same_reachable_owner, rel: REPLYOF, root: Post, owner: Forum, owner_rel: CONTAINEROF}
   - {kind: unique_edge, rel: KNOWS}
   - {kind: unique_edge, rel: HASMEMBER}                       # a person is a member of a forum at most once

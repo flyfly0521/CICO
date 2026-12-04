@@ -12,12 +12,12 @@ source query and added to the middleware's schema.  Every rewrite is printed
 for the target dialect and verified by re-binding; on any doubt the original
 query is returned unchanged.
 """
-import json
 import datetime
+import json
 import re
 import threading
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from .canonical import canonical, first_difference, raw_names, rel_pairs_of
@@ -552,7 +552,7 @@ class IndexMiddleware:
         embedded_queries=False: string-literal queries of a procedure call are
         not looked for (the statement around them, see _rewrite_embedded)."""
         embedded = getattr(self.frontend, 'embedded_queries', None) if embedded_queries else None
-        found = embedded(cypher) if embedded is not None else None
+        found = embedded(cypher, parameters if self.specialize else None) if embedded is not None else None
         if found is not None:
             return self._rewrite_embedded(cypher, *found, parameters, parameter_types)
         union = queryparts.split_union(strip_comments(cypher))
@@ -627,7 +627,7 @@ class IndexMiddleware:
         other parts (e.g. a MATCH ... WITH before the CALL) are rewritten as
         in any statement."""
         results, replacements = [], {}
-        for position, text, mapping in queries:
+        for position, text, mapping, *specialized in queries:
             used = {inner: parameters[outer] for inner, outer in mapping.items()
                     if parameters and outer in parameters and '$' + inner in text}
             types = {inner: parameter_types[outer] for inner, outer in mapping.items()
@@ -636,6 +636,11 @@ class IndexMiddleware:
             results.append(r)
             if r.rewritten:
                 replacements[position] = r.cypher
+                if specialized:
+                    # Specialize only an argument that was successfully rewritten.
+                    names = sorted(set(r.specialized) | specialized[0])
+                    note = 'valid only for the given values of ' + ', '.join('$' + name for name in names)
+                    results[-1] = replace(r, specialized=names, detail=r.detail or note)
         spliced = self.frontend.splice(tokens, replacements) if replacements else cypher
         outer = self.rewrite(spliced, parameters, parameter_types, embedded_queries=False)
         if not replacements and not outer.rewritten:
@@ -1258,21 +1263,32 @@ class IndexMiddleware:
             used = self._carriers_read(selected)
             common.update(indexes=used, route=response.get('route', ''))
         else:
-            from .rel_projections import rewrite as rewrite_rel_projections
-            projection = rewrite_rel_projections(self, internal, types)
-            if projection is None:
-                return self._fallback(cypher, 'no_index_selected', **common)
-            selected, used, premise = projection
-            common.update(indexes=used, route='rel_projections', premises=[premise],
-                          proofs=[dict(rule='rel_projections', indexes=used, checks=[
-                              'total_directed_scan', 'ordered_primary_keys', 'exact_scalar_expression'])])
+            from .pair_aggregates import rewrite as rewrite_pair_aggregates
+            pair = rewrite_pair_aggregates(self, internal, types)
+            if pair is not None:
+                selected, used, premises = pair
+                common.update(indexes=used, route='pair_aggregates', premises=premises,
+                              proofs=[dict(rule='pair_aggregates', indexes=used, checks=[
+                                  'ordered_primary_keys', 'symmetric_or_complementary_witnesses',
+                                  'preserved_grouping', 'group_presence'])])
+            else:
+                from .rel_projections import rewrite as rewrite_rel_projections
+                projection = rewrite_rel_projections(self, internal, types)
+                if projection is None:
+                    return self._fallback(cypher, 'no_index_selected', **common)
+                selected, used, premise = projection
+                common.update(indexes=used, route='rel_projections', premises=[premise],
+                              proofs=[dict(rule='rel_projections', indexes=used, checks=[
+                                  'total_directed_scan', 'ordered_primary_keys', 'exact_scalar_expression'])])
         if not used:
             # RewriterV4 also normalises statements; without an index read a
             # re-printed query has no benefit, so keep the user's text.
             return self._fallback(cypher, 'no_index_selected', 'statement changed without reading an index',
                                   **common)
         try:
-            printed = self.printer.print(selected, output_columns=response.get('columns'))
+            printer = (Printer(self.profile.dialect, explicit_ids=True)
+                       if common.get('route') == 'pair_aggregates' else self.printer)
+            printed = printer.print(selected, output_columns=response.get('columns'))
         except Unsupported as error:
             return self._fallback(cypher, 'unsupported', str(error), **common)
         except (KeyError, TypeError, IndexError) as error:

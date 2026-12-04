@@ -8,6 +8,7 @@ translation is token based and pattern aware; anything it cannot translate
 faithfully raises Unsupported, so the middleware returns the original query.
 Output is verified by translating it back and re-binding.
 """
+import datetime
 import re
 from pathlib import Path
 
@@ -87,8 +88,9 @@ def _translate_constraints(mapping, path):
     translated = []
     for entry in entries:
         entry = dict(entry)
-        if entry.get('rel'):
-            entry['rel'] = rel(entry['rel'])
+        for key in ('rel', 'owner_rel'):
+            if entry.get(key):
+                entry[key] = rel(entry[key])
         translated.append(entry)
     mapping['constraints'] = translated
     mapping['acyclic_rel_types'] = list(dict.fromkeys(rel(t) for t in acyclic))
@@ -181,11 +183,13 @@ class Neo4jFrontend:
         self.rel_pairs = {}     # internal relationship table -> {(src, dst)}
         self.node_names = set()
         self.node_case = {}
+        self.primary_keys = {}
         self.var_tables = {}    # per statement: variable -> node tables
 
     def set_schema(self, schema):
         self.node_names = {v['type_name'].upper() for v in schema.vertices}
         self.node_case = {v['type_name'].upper(): v['type_name'] for v in schema.vertices}
+        self.primary_keys = {v['type_name'].upper(): v.get('primary_keys') for v in schema.vertices}
         self.rel_pairs = {}
         for edge in schema.edges:
             pairs = {(p['source_vertex'].upper(), p['destination_vertex'].upper())
@@ -208,6 +212,8 @@ class Neo4jFrontend:
         tokens = self._with_uniqueness(tokens)
         if self.relax:
             tokens = self._reanchor_root_paths(tokens)
+        from .call_inline import inline_collection_counts
+        tokens = inline_collection_counts(tokens, self)
         multi ={t for t, pairs in self.rel_pairs.items() if len(pairs) > 1}
         internal = render(entity_id_comparisons(tokenize(render(self._translate(tokens))), multi))
         if self.relax:
@@ -217,14 +223,14 @@ class Neo4jFrontend:
     # ------------------------------------------- queries inside procedures
     EMBEDDED = {('gds', 'graph', 'project', 'cypher'): (1, 2)}   # procedure -> query argument positions
 
-    def embedded_queries(self, cypher):
+    def embedded_queries(self, cypher, parameters=None):
         """Cypher queries passed as string literals to a procedure that runs
-        them (GDS Cypher projection: node and relationship query).  The
-        procedure's result depends on such a query only through its rows, so
-        a rewrite with the same rows (and columns) keeps the statement's
-        meaning.  -> (tokens, [(token index, query text, {inner: outer parameter})]),
-        or None.  Parameters reach the query through the config map entry
-        `parameters: {k: $k}`; a query naming any other parameter is skipped."""
+        them (GDS Cypher projection: node and relationship query). The
+        procedure only observes the query's rows and columns. Each entry
+        identifies the argument position, query text and parameter mapping.
+        A computed argument instead identifies a token span and lists the
+        outer parameters used to specialize it. Inner parameters must be
+        passed explicitly through the config map's `parameters` entry."""
         from .normalize import call_args
         tokens = tokenize(strip_comments(cypher).strip().rstrip(';'))
         found = []
@@ -238,17 +244,53 @@ class Neo4jFrontend:
                 if i and tokens[i - 1].text == '.':
                     continue
                 _, args = call_args(tokens, i + k)
+                if len(args) not in (3, 4):
+                    continue
                 mapping = self._config_parameters(args[3]) if len(args) > 3 else {}
                 if mapping is None:
                     continue
                 offset = i + k + 1
                 for n, arg in enumerate(args):
-                    if n in positions and len(arg) == 1 and arg[0].kind == 'string' and arg[0].text[0] == "'":
-                        text = _unquote(arg[0].text)
-                        names = set(re.findall(r'\$([A-Za-z_][A-Za-z0-9_]*)', strip_comments(text)))
-                        if names <= set(mapping):
-                            found.append((tokens.index(arg[0], offset), text, mapping))
+                    if n in positions and arg:
+                        if len(arg) == 1 and arg[0].kind == 'string' and arg[0].text[0] == "'":
+                            text, specialized, position = _unquote(arg[0].text), (), offset
+                        else:
+                            text, specialized = self._embedded_concat(arg, parameters)
+                            position = (offset, offset + len(arg))
+                        if text is not None:
+                            from .syntax import parameter_names
+                            if parameter_names(tokenize(strip_comments(text))) <= set(mapping):
+                                found.append((position, text, mapping, specialized) if specialized
+                                             else (position, text, mapping))
+                    offset += len(arg) + 1
         return (tokens, found) if found else None
+
+    @staticmethod
+    def _embedded_concat(tokens, parameters):
+        """Evaluate a string concatenation with known datetime epochMillis fields."""
+        from .syntax import name, split_top
+
+        parts, specialized = [], set()
+        for operand in split_top(tokens, '+'):
+            if len(operand) == 1 and operand[0].kind == 'string' and operand[0].text[0] == "'":
+                if re.search(r"\\(?:[^\\'\"ntrbf]|$)", operand[0].text[1:-1]):
+                    return None, ()
+                parts.append(_unquote(operand[0].text))
+            elif len(operand) == 3 and operand[0].kind == 'param' and operand[1].text == '.' \
+                    and name(operand[2]) == 'epochMillis':
+                param = operand[0].text[1:].strip('`')
+                value = (parameters or {}).get(param)
+                if not isinstance(value, datetime.datetime):
+                    return None, ()
+                epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+                delta = (value if value.tzinfo is not None else value.replace(tzinfo=epoch.tzinfo)) - epoch
+                parts.append(str(delta // datetime.timedelta(milliseconds=1)))
+                specialized.add(param)
+            else:
+                return None, ()
+        if not specialized or not parts or tokens[0].kind != 'string':
+            return None, ()
+        return ''.join(parts), specialized
 
     @staticmethod
     def _config_parameters(arg):
@@ -274,11 +316,13 @@ class Neo4jFrontend:
 
     @staticmethod
     def splice(tokens, replacements):
-        """Render tokens with string tokens replaced: {token index: query text}."""
-        out = []
-        for i, t in enumerate(tokens):
-            out.append(t.ws + (_quote(replacements[i]) if i in replacements else t.text))
-        return ''.join(out).strip()
+        """Replace a string literal or a span of concatenation operands."""
+        edits = [(p, p + 1, value) if isinstance(p, int) else (*p, value)
+                 for p, value in replacements.items()]
+        out = list(tokens)
+        for start, end, value in sorted(edits, reverse=True):
+            out[start:end] = [Tok('string', _quote(value), tokens[start].ws)]
+        return render(out)
 
     def _optional_carrier_edges(self, internal):
         """Relax stage: relax.py E1 on the translated internal text.  The
@@ -1580,7 +1624,23 @@ class Neo4jFrontend:
                 if func in ('datetime', 'localdatetime'):
                     end, inner = self._call_args(tokens, i + 1)
                     if inner and inner[0].text == '{':
-                        raise Unsupported(f'{t.text}({{...}}) from a map: no internal equivalent')
+                        words = [token.text for token in inner]
+                        number = words[3:-1]
+                        if func != 'datetime' or words[:3] != ['{', 'epochmillis', ':'] or words[-1] != '}' \
+                                or not (len(number) == 1 or len(number) == 2 and number[0] == '-') \
+                                or not number[-1].isdigit():
+                            raise Unsupported(f'{t.text}({{...}}) from a map: no internal equivalent')
+                        try:
+                            value = datetime.datetime(1970, 1, 1) + datetime.timedelta(
+                                milliseconds=int(''.join(number)))
+                        except OverflowError:
+                            raise Unsupported('epochmillis is outside the internal datetime range') from None
+                        from .normalize import timestamp_text
+                        new = tokenize(f"TIMESTAMP('{timestamp_text(value)}')")
+                        new[0].ws = t.ws
+                        out.extend(new)
+                        i = end
+                        continue
                     if len(inner) == 1 and inner[0].kind == 'string':
                         # literal: timestamp('...') folds to a TIMESTAMP literal
                         out.append(Tok('ident', 'timestamp', t.ws))

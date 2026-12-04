@@ -65,7 +65,8 @@ def iter_entities(value):
 
 
 class Printer:
-    def __init__(self, dialect=None):
+    def __init__(self, dialect=None, *, explicit_ids=False):
+        self.explicit_ids = explicit_ids
         self.dialect = dialect if isinstance(dialect, Dialect) else get_dialect(dialect or 'neug')
 
     # ------------------------------------------------------------- naming
@@ -447,7 +448,7 @@ class Printer:
             # only one is (e.g. id(k) = id(rel), rel an UNWIND variable), the
             # bare `k` would compare a relationship with an ID: print id(k).
             ids = [c.get('k') == 'PROPERTY' and c.get('property') == INTERNAL_ID for c in e['children']]
-            if ids[0] != ids[1]:
+            if ids[0] != ids[1] and not self.explicit_ids:
                 args = [f'id({self.expr(c)})' if is_id else self.expr(c)
                         for c, is_id in zip(e['children'], ids)]
                 return self.dialect.function(kind, args, e)
@@ -457,8 +458,8 @@ class Printer:
             if owner is None:
                 raise Unsupported('property of an unknown owner')
             if e['property'] == INTERNAL_ID:
-                # `count(x)`, `x IS NULL`, `x = y` bind to the internal ID.
-                return self.dialect.ident(owner)
+                identifier = self.dialect.ident(owner)
+                return f'id({identifier})' if self.explicit_ids else identifier
             if e['property'].upper() == '_LENGTH':
                 # the hidden length property NeuG binds length(path) of a recursive relationship to
                 return self.dialect.path_length(owner, e['owner'])

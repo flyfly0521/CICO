@@ -35,6 +35,9 @@ Kinds
                    (or: every `to` node has at least one incoming `rel`)
   endpoint_labels  every `rel` leaving a `from` node ends at a `to` node
   unique_edge      at most one relationship per ordered endpoint pair
+  no_self_loop     a relationship never connects a node to itself
+  same_reachable_owner  both ends of rel reach the same set of owner nodes
+                        via rel*0.. to a root with an incoming owner_rel
   unique_property  no two `label` nodes share a non-null `property` value
   required_property  every `label` node has a non-null `property`
 """
@@ -44,7 +47,8 @@ from pathlib import Path
 
 import yaml
 
-KINDS = {'at_most_one', 'at_least_one', 'endpoint_labels', 'unique_edge', 'unique_property', 'required_property'}
+KINDS = {'at_most_one', 'at_least_one', 'endpoint_labels', 'unique_edge', 'no_self_loop', 'same_reachable_owner',
+         'unique_property', 'required_property'}
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,9 @@ class Constraint:
     dst: str = ''
     label: str = ''
     prop: str = ''
+    root: str = ''
+    owner: str = ''
+    owner_rel: str = ''
 
     def describe(self):
         if self.kind in ('at_most_one', 'at_least_one'):
@@ -64,6 +71,11 @@ class Constraint:
             return f'endpoint_labels: (:{self.src})-[:{self.rel}]->(:{self.dst})'
         if self.kind == 'unique_edge':
             return f'unique_edge: -[:{self.rel}]-> per ordered pair'
+        if self.kind == 'no_self_loop':
+            return f'no_self_loop: -[:{self.rel}]->'
+        if self.kind == 'same_reachable_owner':
+            return (f'same_reachable_owner: -[:{self.rel}*0..]->(:{self.root})'
+                    f'<-[:{self.owner_rel}]-(:{self.owner})')
         return f'{self.kind}: {self.label}.{self.prop}'
 
     def check(self):
@@ -86,10 +98,27 @@ class Constraint:
         if self.kind == 'unique_edge':
             return (f'MATCH (a)-[r:`{self.rel}`]->(b) WITH a, b, count(r) AS c '
                     'WHERE c > 1 RETURN count(*) AS violations')
+        if self.kind == 'no_self_loop':
+            return f'MATCH (n)-[r:`{self.rel}`]->(n) RETURN count(r) AS violations'
+        if self.kind == 'same_reachable_owner':
+            root = f'(:`{self.root}`)'
+            return self._owner_check(root, root, f'(f:`{self.owner}`)')
         if self.kind == 'required_property':
             return f'MATCH (n:`{self.label}`) WHERE n.`{self.prop}` IS NULL RETURN count(n) AS violations'
         return (f'MATCH (n:`{self.label}`) WHERE n.`{self.prop}` IS NOT NULL '
                 f'WITH n.`{self.prop}` AS v, count(n) AS c WHERE c > 1 RETURN count(v) AS violations')
+
+
+    def _owner_check(self, root, other_root, owner, root_filter='', other_filter='', owner_filter=''):
+        def missing(a, b):
+            path = f'-[:`{self.rel}`*0..]->{{}}<-[:`{self.owner_rel}`]-'
+            other = (f'NOT EXISTS {{ MATCH ({b}){path.format(other_root)}(f)'
+                     + (f' WHERE {other_filter}' if other_filter else '') + ' }')
+            where = ' AND '.join(filter(None, (root_filter, owner_filter, other)))
+            return f'EXISTS {{ MATCH ({a}){path.format(root)}{owner} WHERE {where} }}'
+
+        return (f'MATCH (a)-[r:`{self.rel}`]->(b) WHERE {missing("a", "b")} OR {missing("b", "a")} '
+                'RETURN count(r) AS violations')
 
 
 class Constraints:
@@ -103,13 +132,16 @@ class Constraints:
             if kind not in KINDS:
                 raise ValueError(f'unknown constraint kind {kind!r}')
             item = Constraint(kind, entry.get('rel', ''), entry.get('from', ''), entry.get('to', ''),
-                              entry.get('label', ''), entry.get('property', ''))
+                              entry.get('label', ''), entry.get('property', ''), entry.get('root', ''),
+                              entry.get('owner', ''), entry.get('owner_rel', ''))
             if kind in ('at_most_one', 'at_least_one') and bool(item.src) == bool(item.dst):
                 raise ValueError(f'{kind} needs exactly one of from/to: {entry}')
             if kind == 'endpoint_labels' and not (item.rel and item.src and item.dst):
                 raise ValueError(f'endpoint_labels needs rel, from and to: {entry}')
-            if kind == 'unique_edge' and not item.rel:
+            if kind in ('unique_edge', 'no_self_loop') and not item.rel:
                 raise ValueError(f'{kind} needs rel: {entry}')
+            if kind == 'same_reachable_owner' and not all((item.rel, item.root, item.owner, item.owner_rel)):
+                raise ValueError(f'{kind} needs rel, root, owner and owner_rel: {entry}')
             if kind in ('unique_property', 'required_property') and not (item.label and item.prop):
                 raise ValueError(f'{kind} needs label and property: {entry}')
             self.items.append(item)
@@ -196,8 +228,13 @@ class Constraints:
                         f'WHERE c > 1 RETURN count(n) AS violations')
             plain = f'(n)-[:{c.rel}]->()' if c.src else f'()-[:{c.rel}]->(n)'
             return f'MATCH {node}{where(pred, "NOT EXISTS { MATCH " + plain + " }")} RETURN count(n) AS violations'
-        if c.kind == 'unique_edge':
+        if c.kind in ('unique_edge', 'no_self_loop'):
             return c.check()
+        if c.kind == 'same_reachable_owner':
+            root, root_filter = self._node('root', c.root)
+            other, other_filter = self._node('other', c.root)
+            owner, owner_filter = self._node('f', c.owner)
+            return c._owner_check(root, other, owner, root_filter, other_filter, owner_filter)
         if c.kind == 'endpoint_labels':
             node, pred = self._node('n', c.src)
             return (f'MATCH {node}-[r:{c.rel}]->(x){where(pred, "NOT " + self._member("x", c.dst))} '
@@ -222,11 +259,12 @@ def read_file(path):
             raise ValueError(f'{path}: class {name} needs tables, or table/property/value')
     entries = list(doc.get('constraints') or [])
     for entry in entries:
-        for key in ('from', 'to', 'label'):
+        for key in ('from', 'to', 'label', 'root', 'owner'):
             if entry.get(key) and entry[key] not in classes:
                 raise ValueError(f'{path}: {entry} uses undeclared class {entry[key]}')
-        if entry.get('rel'):
-            entry['rel'] = entry['rel'].upper()
+        for key in ('rel', 'owner_rel'):
+            if entry.get(key):
+                entry[key] = entry[key].upper()
     return classes, [r.upper() for r in doc.get('acyclic') or []], entries
 
 

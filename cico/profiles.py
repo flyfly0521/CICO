@@ -70,6 +70,9 @@ RULES = {r.name: r for r in (
     Rule('rel_projections',
          'deterministic edge projections read from a total relationship FILL',
          constraints=True),
+    Rule('pair_aggregates',
+         'grouped undirected edge scans answered by ordered-pair aggregates',
+         hooks=('frontend.acyclic', 'frontend.typed'), constraints=True),
     Rule('constraint_retry',
          'retry with declared-constraint simplifications: implied type classes, key identities, '
          'constant keys (frontend relax stage + key_constants)',
