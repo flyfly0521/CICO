@@ -546,6 +546,17 @@ class IndexMiddleware:
 
     # ------------------------------------------------------------ rewrite
     def rewrite(self, cypher, parameters=None, parameter_types=None, embedded_queries=True):
+        """A rewritten statement, printed for the target (see _rewrite_statement).
+        Kuzu: a bare projection item repeated over one aggregated column is
+        read from an UNWIND copy (kuzu_compat), after the verification guard:
+        Kuzu 0.10 mis-evaluates the repeated column."""
+        result = self._rewrite_statement(cypher, parameters, parameter_types, embedded_queries)
+        if result.rewritten and result.cypher and self.profile.dialect.name == 'kuzu':
+            from .kuzu_compat import distinct_projection_columns
+            result.cypher = distinct_projection_columns(result.cypher)
+        return result
+
+    def _rewrite_statement(self, cypher, parameters=None, parameter_types=None, embedded_queries=True):
         """Ordinary pipeline; then, only if it leaves the statement unchanged,
         constraint-backed fallbacks.  Declared constraints a rewrite relied on
         are listed in Result.premises (a superset: probes count as well).
