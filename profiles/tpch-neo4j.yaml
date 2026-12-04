@@ -1,0 +1,8 @@
+# Neo4j TPC-H <-> middleware internal schema.
+# IncGQ-experiment-docs/Neo4j/scripts/import/import_tpch.py writes the NeuG
+# import config (NeuG/scripts/import/configs/tpch/graph-tpch.yaml) unchanged:
+# one label per vertex type, one relationship type per edge type, and the key
+# column kept as property `id`, i.e. the NeuG/Kuzu names.
+labels: {}
+typed_labels: {}
+rel_types: {}

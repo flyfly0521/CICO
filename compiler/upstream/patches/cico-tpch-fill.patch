@@ -1,0 +1,189 @@
+# CICO development 2026-11-29 on develop: TPC-H FILL support and SUM/MIN/MAX
+# presence, after docs NeuG/patches/tpch-fill-fixes.patch (the hunks that apply to
+# this compiler): DATE literals/types and CONTAINS/STARTS WITH/ENDS WITH (as
+# NeuG regex matches) in FILL expressions and predicate keys, CAST-to-DOUBLE
+# sources of a FILL SUM as non-NULL, and a node FILL SUM/MIN/MAX read in a
+# mandatory MATCH keeps only anchors with a group (row count state > 0).
+# NeuG-relative paths.
+diff --git a/src/compiler/binder/expression/index_predicate_key.cpp b/src/compiler/binder/expression/index_predicate_key.cpp
+index e0b283c..11b4bb2 100644
+--- a/src/compiler/binder/expression/index_predicate_key.cpp
++++ b/src/compiler/binder/expression/index_predicate_key.cpp
+@@ -97,7 +97,8 @@ std::optional<CanonicalKeyNode> canonicalKeyNode(std::string_view input, size_t
+   }
+   if (is(ExpressionType::FUNCTION)) {
+     static const std::set<std::string> supported = {
+-        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST"};
++        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST",
++        "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
+     if (fields.size() < 4 || !supported.contains(fields[2])) return std::nullopt;
+     childrenBegin = 4;
+   } else if (is(ExpressionType::CASE_ELSE)) {
+@@ -228,7 +229,8 @@ std::optional<std::string> structuralKey(
+     // their typed arguments/result. The FILL maintenance converter separately
+     // verifies that the stored source supports incremental evaluation.
+     static const std::set<std::string> supported = {
+-        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST"};
++        "+", "-", "*", "/", "%", "LABEL", "STRUCT_EXTRACT", "TIMESTAMP", "TO_DATE", "TO_INTERVAL", "CAST",
++        "CONTAINS", "STARTS_WITH", "ENDS_WITH"};
+     if (!supported.contains(function.name)) return std::nullopt;
+     appendField(key, function.name);
+     appendField(key, function.signatureToString());
+diff --git a/src/compiler/binder/rewriter/rewriter_v4.cpp b/src/compiler/binder/rewriter/rewriter_v4.cpp
+index 655b3e8..b9c7cb7 100644
+--- a/src/compiler/binder/rewriter/rewriter_v4.cpp
++++ b/src/compiler/binder/rewriter/rewriter_v4.cpp
+@@ -4384,9 +4384,40 @@ void RewriterV4::nodeIndexRewrite(NormalizedQueryPart& queryPart,
+       anchorBoundByEarlierPart &&
+       matchClause.getMatchClauseType() == MatchClauseType::MATCH &&
+       (matchClause.hasPredicate() || !indexInfo.getPresenceColumns().empty());
++  // A SUM/MIN/MAX read from a node FILL replaces an aggregate over the
++  // anchor's matches; a mandatory MATCH drops anchors without a qualifying
++  // match, while the stored column holds the default for them. The FILL's
++  // row count state (> 0) keeps exactly the anchors that have a group
++  // (TPC-H Q14/Q15/Q20: a part or supplier without a shipment in the window).
++  const bool aggregateNeedsPresence =
++      matchClause.getMatchClauseType() == MatchClauseType::MATCH &&
++      indexInfo.getFillType() == FillEntryType::NODE &&
++      !indexInfo.getRowCountColumn().empty() &&
++      std::any_of(propertyRewriteTargets.begin(), propertyRewriteTargets.end(),
++                  [](const auto& item) {
++                    if (item.first->expressionType != ExpressionType::AGGREGATE_FUNCTION)
++                      return false;
++                    const auto& name = item.first->template constCast<AggregateFunctionExpression>()
++                                           .getFunction().name;
++                    return name == "SUM" || name == "MIN" || name == "MAX";
++                  });
+   if (!anchorAlreadyBound || aggregateEndpointPresenceOnlyCandidate ||
+-      anchorCarriesBoundFilter) {
++      anchorCarriesBoundFilter || aggregateNeedsPresence) {
+     graph.addQueryNode(targetNode);
++    if (aggregateNeedsPresence) {
++      const auto fillTable = getFillTableContext(indexInfo);
++      if (fillTable.has_value() &&
++          fillTable->entry->containsProperty(indexInfo.getRowCountColumn())) {
++        auto present = binder->getExpressionBinder()->bindComparisonExpression(
++            ExpressionType::GREATER_THAN,
++            expression_vector{makeFillPropertyExpression(*fillTable,
++                PropertyRewriteTarget{targetNode->getUniqueName(),
++                    targetNode->getVariableName(), indexInfo.getRowCountColumn()}),
++                binder->getExpressionBinder()->createLiteralExpression(Value(int64_t{0}))});
++        matchClause.setPredicate(binder->getExpressionBinder()->combineBooleanExpressions(
++            ExpressionType::AND, matchClause.getPredicate(), present));
++      }
++    }
+     if (matchClause.getMatchClauseType() == MatchClauseType::OPTIONAL_MATCH &&
+         !indexInfo.getRowCountColumn().empty()) {
+       // A public COUNT(*) column of the FILL holds the same per-group row
+diff --git a/src/compiler/catalog/catalog_entry/fill_index_aux_info.cpp b/src/compiler/catalog/catalog_entry/fill_index_aux_info.cpp
+index 1481513..bcc9a49 100644
+--- a/src/compiler/catalog/catalog_entry/fill_index_aux_info.cpp
++++ b/src/compiler/catalog/catalog_entry/fill_index_aux_info.cpp
+@@ -1881,6 +1881,9 @@ static bool nonNullSourceValue(const binder::Expression& expression,
+         expression.constCast<binder::ScalarFunctionExpression>()
+             .getFunction()
+             .name;
++    if (function.starts_with("CAST") && expression.getNumChildren() >= 1 &&
++        expression.getDataType().getLogicalTypeID() == common::LogicalTypeID::DOUBLE)
++      return nonNullSourceValue(*expression.getChild(0), source);
+     if (function != "+" && function != "-" && function != "*")
+       return false;
+     for (const auto& child : expression.getChildren())
+diff --git a/src/compiler/catalog/catalog_entry/fill_index_expr_converter.cpp b/src/compiler/catalog/catalog_entry/fill_index_expr_converter.cpp
+index cfbe841..2b1827d 100644
+--- a/src/compiler/catalog/catalog_entry/fill_index_expr_converter.cpp
++++ b/src/compiler/catalog/catalog_entry/fill_index_expr_converter.cpp
+@@ -11,6 +11,7 @@
+ #include "neug/compiler/binder/expression/scalar_function_expression.h"
+ #include "neug/compiler/binder/expression/variable_expression.h"
+ #include "neug/compiler/common/types/timestamp_t.h"
++#include "neug/compiler/common/types/date_t.h"
+ #include "neug/compiler/common/constants.h"
+ #include "neug/compiler/common/enums/expression_type.h"
+ #include "neug/compiler/common/types/types.h"
+@@ -88,6 +89,15 @@ std::unique_ptr<::common::IrDataType> ConvertLogicalType(
+         temporalType.release());
+     break;
+   }
++  case LogicalTypeID::DATE: {
++    auto temporalType = std::make_unique<::common::Temporal>();
++    auto date = std::make_unique<::common::Temporal_Date>();
++    date->set_date_format(
++        ::common::Temporal::DateFormat::Temporal_DateFormat_DF_YYYY_MM_DD);
++    temporalType->set_allocated_date(date.release());
++    result->mutable_data_type()->set_allocated_temporal(temporalType.release());
++    break;
++  }
+   case LogicalTypeID::NODE: {
+     auto graphType = std::make_unique<::common::GraphDataType>();
+     graphType->set_element_opt(::common::GraphDataType::GraphElementOpt::
+@@ -141,6 +151,9 @@ std::unique_ptr<::common::Value> ConvertLiteralValue(
+     valuePB->set_str(
+         common::Timestamp::toString(value.getValue<common::timestamp_t>()));
+     break;
++  case LogicalTypeID::DATE:
++    valuePB->set_str(common::Date::toString(value.getValue<common::date_t>()));
++    break;
+   default:
+     THROW_BINDER_EXCEPTION("Unsupported literal type in FILL expression: " +
+                            value.getDataType().toString());
+@@ -240,6 +253,16 @@ std::unique_ptr<::common::ExprOpr> MakeToDatetimeOp(
+   return opr;
+ }
+ 
++std::unique_ptr<::common::ExprOpr> MakeToDateOp(
++    const std::string& date, const LogicalType& dataType) {
++  auto opr = std::make_unique<::common::ExprOpr>();
++  auto toDate = std::make_unique<::common::ToDate>();
++  toDate->set_date_str(date);
++  opr->set_allocated_to_date(toDate.release());
++  opr->set_allocated_node_type(ConvertLogicalType(dataType).release());
++  return opr;
++}
++
+ class FillIndexExprConverter {
+  public:
+   explicit FillIndexExprConverter(
+@@ -285,7 +308,14 @@ class FillIndexExprConverter {
+     switch (expr.expressionType) {
+     case ExpressionType::LITERAL: {
+       const auto& lit = expr.constCast<binder::LiteralExpression>();
+-      target->add_operators()->CopyFrom(*MakeConstOp(lit.getValue()));
++      if (!lit.getValue().isNull() &&
++          lit.getDataType().getLogicalTypeID() == LogicalTypeID::DATE) {
++        target->add_operators()->CopyFrom(*MakeToDateOp(
++            common::Date::toString(lit.getValue().getValue<common::date_t>()),
++            lit.getDataType()));
++      } else {
++        target->add_operators()->CopyFrom(*MakeConstOp(lit.getValue()));
++      }
+       break;
+     }
+     case ExpressionType::PROPERTY: {
+@@ -382,6 +412,26 @@ class FillIndexExprConverter {
+       const auto& funcExpr = expr.constCast<binder::ScalarFunctionExpression>();
+       const std::string& funcName = funcExpr.getFunction().name;
+       const auto& children = funcExpr.getChildren();
++      if (funcName == "CONTAINS" || funcName == "STARTS_WITH" ||
++          funcName == "ENDS_WITH") {
++        if (children.size() != 2 ||
++            children[1]->expressionType != ExpressionType::LITERAL)
++          THROW_BINDER_EXCEPTION("FILL string predicate requires a literal pattern");
++        const auto& literal = children[1]->constCast<binder::LiteralExpression>();
++        std::string pattern = literal.getValue().getValue<std::string>();
++        if (funcName == "CONTAINS") pattern = ".*" + pattern + ".*";
++        else if (funcName == "STARTS_WITH") pattern = "^" + pattern + ".*";
++        else pattern = ".*" + pattern + "$";
++        target->add_operators()->CopyFrom(
++            *MakeBrace(::common::ExprOpr::Brace::ExprOpr_Brace_LEFT_BRACE));
++        EmitInto(*children[0], target);
++        target->add_operators()->CopyFrom(
++            *MakeLogicalOp(::common::Logical::REGEX, expr.getDataType()));
++        target->add_operators()->CopyFrom(*MakeConstOp(common::Value(pattern)));
++        target->add_operators()->CopyFrom(
++            *MakeBrace(::common::ExprOpr::Brace::ExprOpr_Brace_RIGHT_BRACE));
++        break;
++      }
+       if (children.size() == 2 &&
+           (funcName == "+" || funcName == "-" || funcName == "*" ||
+            funcName == "/" || funcName == "%")) {
